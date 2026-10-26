@@ -52,6 +52,7 @@ enum SelfTest {
         caret(r)
         resilience(r)
         dailyUse(r)
+        pinning(r)
 
         print("selftest: \(r.passed) passed, \(r.failures.count) failed")
         for failure in r.failures {
@@ -1323,6 +1324,202 @@ enum SelfTest {
             let m = PanelModel()
             r.check("daily: nothing to discard to begin with",
                     m.discardUnusedDraftRows().isEmpty)
+        }
+    }
+
+    // MARK: - Pinning
+
+    /// A pin is a promotion inside a group, not a new creation date. The order
+    /// is the part that is easy to get quietly wrong: it has to beat "newest
+    /// first" without beating "open before done", and a file with two identical
+    /// timestamps has to come out the same way every time.
+    private static func pinning(_ r: Results) {
+        // A file written before the field existed has no `pinned` key at all.
+        do {
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-unpinned-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let legacy = """
+            [{"id":"11111111-1111-1111-1111-111111111111","title":"old one",\
+            "done":false,"createdAt":"2026-01-01T00:00:00Z"},
+            {"id":"22222222-2222-2222-2222-222222222222","title":"old two",\
+            "done":false,"createdAt":"2026-01-02T00:00:00Z"}]
+            """
+            try! Data(legacy.utf8).write(to: url)
+            let reopened = TodoStore(fileURL: url)
+            reopened.load()
+            r.equal("pin: a file with no pinned key loads as unpinned",
+                    reopened.items.map(\.pinned), [false, false])
+        }
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("a")
+            s.add("b")
+            r.check("pin: nothing starts pinned", s.items.allSatisfy { !$0.pinned })
+
+            let first = s.items[0].id
+            s.togglePinned(id: first)
+            r.check("pin: ⌥P sets the flag",
+                    s.items.first { $0.id == first }?.pinned == true)
+        }
+
+        // A pin is a promotion, not a new creation date: it has to beat a task
+        // written later, and one undo has to put both the flag and the order
+        // back.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("older")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("newer")
+            let older = s.items.first { $0.title == "older" }!.id
+            let before = s.visibleItems.map(\.title)
+
+            s.togglePinned(id: older)
+            r.equal("pin: a pinned task sorts above a newer unpinned one",
+                    s.visibleItems.map(\.title), ["older", "newer"])
+
+            s.undo()
+            r.check("pin: one undo removes the pin and restores the order",
+                    s.items.first { $0.id == older }?.pinned == false
+                        && s.visibleItems.map(\.title) == before)
+        }
+
+        // Pinned tasks are still ordered among themselves by the group's own
+        // rule, not by when they were pinned.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            for title in ["oldest", "middle", "newest"] {
+                s.add(title)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let oldest = s.items.first { $0.title == "oldest" }!.id
+            let newest = s.items.first { $0.title == "newest" }!.id
+
+            s.togglePinned(id: oldest)
+            s.togglePinned(id: newest)
+            r.equal("pin: several pinned tasks keep newest-first among themselves",
+                    s.visibleItems.map(\.title), ["newest", "oldest", "middle"])
+        }
+
+        // Unpinning is not "put it back where it was pinned": the task returns
+        // to the place its creation time gives it.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            for title in ["a", "b", "c"] {
+                s.add(title)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let oldest = s.items.first { $0.title == "a" }!.id
+
+            s.togglePinned(id: oldest)
+            s.togglePinned(id: oldest)
+            r.equal("pin: unpinning returns a task to creation order",
+                    s.visibleItems.map(\.title), ["c", "b", "a"])
+        }
+
+        // A pin moves a task inside its group, never across the open/done line.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("open")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("done old")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("done new")
+
+            let old = s.items.first { $0.title == "done old" }!.id
+            let new = s.items.first { $0.title == "done new" }!.id
+            s.toggle(id: old)
+            Thread.sleep(forTimeInterval: 0.004)
+            s.toggle(id: new)
+            s.togglePinned(id: old)
+
+            r.equal("pin: a pinned done task sits above other done tasks but below every open task",
+                    s.visibleItems.map(\.title), ["open", "done old", "done new"])
+        }
+
+        // A selection can contain both states; the first row decides, and the
+        // whole batch is one history entry.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("pinned")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("plain")
+            let pinned = s.items.first { $0.title == "pinned" }!.id
+            let plain = s.items.first { $0.title == "plain" }!.id
+            s.togglePinned(id: pinned)
+
+            // First id is the unpinned one, so the batch pins both.
+            s.togglePinned(ids: [plain, pinned])
+            let bothPinned = s.items.allSatisfy(\.pinned)
+            s.undo()
+            r.check("pin: a mixed selection moves together in one undo step",
+                    bothPinned
+                        && s.items.first { $0.id == pinned }?.pinned == true
+                        && s.items.first { $0.id == plain }?.pinned == false)
+        }
+
+        // Nothing on the list means nothing to record.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("a")
+            s.undo()
+            s.togglePinned(ids: [UUID()])
+            r.check("pin: pinning ids that are not on the list costs no history",
+                    !s.canUndo)
+        }
+
+        // A pin on a sub-task stays inside its parent's list, and does not
+        // close or finish the parent.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("go market")
+            let parent = s.items.first!.id
+            for title in ["first", "second"] {
+                s.addSubtask(title, under: parent)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let second = s.items.first { $0.title == "second" }!.id
+            s.togglePinned(id: second)
+
+            let branch = s.branches.first { $0.item.id == parent }
+            r.check("pin: a pinned sub-task sorts to the top of its parent's children and leaves it open",
+                    branch?.children.map(\.item.title) == ["second", "first"]
+                        && branch?.item.expanded == true
+                        && branch?.item.done == false)
+        }
+
+        // The file is hand-editable, so two tasks can carry the same timestamp.
+        // The same two tasks, written in opposite array order, must load in the
+        // same order — otherwise they shuffle between renders.
+        do {
+            let one = TodoItem(title: "one", createdAt: Date(timeIntervalSince1970: 100))
+            let two = TodoItem(title: "two", createdAt: Date(timeIntervalSince1970: 100))
+            let firstURL = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-sort-a-\(UUID().uuidString).json")
+            let secondURL = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-sort-b-\(UUID().uuidString).json")
+            defer {
+                try? FileManager.default.removeItem(at: firstURL)
+                try? FileManager.default.removeItem(at: secondURL)
+            }
+            try! JSONEncoder.todo.encode([one, two]).write(to: firstURL)
+            try! JSONEncoder.todo.encode([two, one]).write(to: secondURL)
+
+            let first = TodoStore(fileURL: firstURL)
+            first.load()
+            let second = TodoStore(fileURL: secondURL)
+            second.load()
+            r.equal("sort: two tasks with the same createdAt load in the same order",
+                    first.visibleItems.map(\.title), second.visibleItems.map(\.title))
         }
     }
 }
