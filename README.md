@@ -52,6 +52,7 @@ reason to throw away something you already typed.
 | **⇧↑ ⇧↓** | extend the selection to the next task |
 | **⌘A** | select every task on screen, sub-tasks included |
 | **Space** | tick the selected task off (or back on), then move to the next |
+| **⌥P** | pin the highlighted task to the top, or unpin it |
 | **Delete** / **⌫** | remove the selected task |
 | **⇧⌫** | throw away everything already finished |
 | **⌘Z** | undo — bring back a deleted task, or untick a ticked one |
@@ -67,6 +68,18 @@ you to the bottom of the list once per task and then throw you straight back.
 The highlight goes to whatever row took its place instead, which is also what
 deleting already did. Tick several at once with **⌘A** and the selection stays
 put, because after a mass tick there is no "next".
+
+**⌥P** pins the highlighted task to the top of its group, or unpins it. Pinned
+tasks sort above the rest of their group and stay newest-first among
+themselves; a pin beats "newest first" but not "open before done", so ticking a
+pinned task still sinks it into the finished group, above the other finished
+tasks. Pinning a whole multi-selection moves it together as one undo step, and
+the highlight stays on the row you pinned instead of moving on the way it does
+after a tick — a pin is a deliberate promotion, so the thing you promoted is the
+thing you want to keep looking at. The `*` at the right of the row is the
+marker. The list's default order is still capture order — the thing you just
+wrote is the thing you can see — and a pin is for the few things that are next,
+not a second way to reorder everything.
 
 **⇧⌫** clears the finished tasks in one go. Without it the list fills with
 struck-through rows and the work still to do gets pushed off the bottom of the
@@ -169,8 +182,8 @@ Open tasks sit at the top, ticked-off ones sink to the bottom. The footer
 counts top-level tasks only — a sub-task is a step *inside* a task, so
 counting them made the number disagree with the rows on screen — and it spells
 "sub task" as two words, which is the same as the placeholders. Once anything
-is finished it adds "· N done": the same number **⇧⌫** is about to throw away.
-The footer always tells you which keys are live right now.
+is finished the hint adds `⇧⌫ clear N done`: the same number **⇧⌫** is about to
+throw away. The footer always tells you which keys are live right now.
 
 Clicking `todo` in Spotlight while it is already running re-opens the panel
 rather than doing nothing.
@@ -190,7 +203,7 @@ apps that raise their own window to go fullscreen cannot cover it.
 - **Click the `[]` / `[x]`** — ticks that task off, and leaves the selection
   where it was
 - **Click a highlighted task** — edits its title in place, caret at the end
-- **Right-click a task** — mark done, edit title, or delete
+- **Right-click a task** — mark done, edit title, pin to top, or delete
 - **The gear** — opens the settings screen
 
 Editing a title in place is the fix for a typo. The only way to correct one
