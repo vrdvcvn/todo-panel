@@ -38,6 +38,13 @@ thing you opened the panel for.
 A half-typed draft is deliberately *kept*, though. Reopening the panel is no
 reason to throw away something you already typed.
 
+The panel is a popover, not a window that stays where you put it: click
+anywhere outside it — the desktop, another app, the menu bar — and it puts
+itself away, as it does when you switch to another app with ⌘Tab. It hides
+rather than quits. The process, the hotkey and the list are still there, and
+⌥Space brings the panel straight back with a half-typed task still in the
+prompt.
+
 | Key | Does |
 |---|---|
 | type, then **Return** | add a task, and stay in the bar for the next one |
@@ -189,8 +196,9 @@ Clicking `todo` in Spotlight while it is already running re-opens the panel
 rather than doing nothing.
 
 The panel belongs to every Space, so **⌥Space** works the same over a fullscreen
-app as on the desktop, and it is raised well above the normal window level so
-apps that raise their own window to go fullscreen cannot cover it.
+app as on the desktop, and swiping to another desktop leaves it open rather than
+putting it away. It is raised well above the normal window level so apps that
+raise their own window to go fullscreen cannot cover it.
 
 ## With the mouse
 
@@ -345,7 +353,7 @@ Sources/todo-keep/
 ├── Models/UUID+DraftRow.swift a stable identity for a blank sub-task row
 ├── Store/TodoStore.swift      JSON persistence, undo history, the task tree
 ├── Helpers/KeyWindow.swift    window that can take focus while an agent app
-├── Helpers/PanelController.swift  show / hide / centre, and the ⌘A ⌘Z ⌘Y monitor
+├── Helpers/PanelController.swift  show / hide / centre, click-away dismissal, and the ⌘A ⌘Z ⌘Y monitor
 ├── Helpers/HotKeyKeeper.swift  hand-off to todo-keep on quit
 ├── Helpers/Diag.swift         run log
 ├── Services/LoginItem.swift   SMAppService launch at login

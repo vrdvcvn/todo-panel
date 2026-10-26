@@ -8,17 +8,40 @@ import SwiftUI
 /// pieces that app did not need (a HUD window, `isMovableByWindowBackground`)
 /// dropped and explicit show/hide added.
 @MainActor
-final class PanelController {
+final class PanelController: NSObject {
     static let panelSize = NSSize(width: 460, height: 540)
 
     private let store: TodoStore
     private let model = PanelModel()
     private var window: KeyWindow?
     private var historyMonitor: Any?
+    private var outsideClickMonitor: Any?
+
+    /// A Space switch can deactivate the app without the user leaving the panel.
+    /// Give the change notification a moment to arrive before dismissing, so a
+    /// swipe to another desktop keeps the panel on screen.
+    private var pendingDeactivationHide: DispatchWorkItem?
+    private var lastSpaceChange = Date.distantPast
+
+    /// How long after a Space change an app deactivation is still treated as
+    /// part of that change rather than the user going to another app.
+    private let spaceChangeGrace: TimeInterval = 0.5
+
+    /// True while `hide()` is running.
+    ///
+    /// A click on another app can arrive as both a global mouse-down and an app
+    /// deactivation. The two are serialized on the main thread, but this keeps
+    /// a second signal from re-entering the cleanup if it ever lands while the
+    /// first is still unwinding.
+    private var isHiding = false
 
     init(store: TodoStore) {
         self.store = store
+        super.init()
         installHistoryMonitor()
+        installOutsideClickMonitor()
+        installDeactivationMonitor()
+        installSpaceChangeMonitor()
     }
 
     /// Undo, redo and select-all, in one place, for both the prompt and the list.
@@ -35,6 +58,13 @@ final class PanelController {
     private func installHistoryMonitor() {
         historyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+
+            // A hidden panel must not act on keys. It can be hidden while `todo`
+            // is still the active app — clicking a menu-bar extra is the case
+            // that matters — and a local monitor sees keys before anything else
+            // does. ⌘Z would otherwise undo the list with nothing on screen to
+            // show it.
+            guard self.isVisible else { return event }
 
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             guard modifiers.contains(.command) else { return event }
@@ -85,6 +115,107 @@ final class PanelController {
         }
     }
 
+    /// The literal half of "click anywhere else".
+    ///
+    /// App deactivation catches another app taking over, but not system UI that
+    /// never activates an app — a menu-bar extra, Control Center, a notification.
+    /// A global mouse monitor sees those clicks as well. Only mouse events are
+    /// monitored, which is not gated behind Accessibility or Input Monitoring, and
+    /// the handler returns at once while the panel is hidden. The event is
+    /// observed, never swallowed, and its coordinates are not read.
+    private func installOutsideClickMonitor() {
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            guard let self, self.isVisible else { return }
+            // Event monitors are always called on the main thread. No async hop,
+            // so a click that lands while the panel is hidden cannot race a show
+            // that happens on the next turn.
+            self.hide(restoringFocus: false, reason: "click outside")
+        }
+    }
+
+    /// The precise "the user went elsewhere" signal.
+    ///
+    /// Deliberately not `windowDidResignKey`: a window can lose key without the app
+    /// losing activation — the emoji picker and menu tracking do this — and hiding
+    /// then would take the panel away while the user is still working in it.
+    ///
+    /// Selector-based rather than block-based. The block API is `@Sendable`, so it
+    /// would need a hop to the main actor; the selector runs synchronously on the
+    /// main thread, so the dismissal happens in the same runloop turn rather than a
+    /// task later.
+    private func installDeactivationMonitor() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidResignActive(_:)),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+    }
+
+    /// Keeps the panel through a Space change.
+    ///
+    /// Swiping to a desktop whose front app is not `todo` deactivates the app,
+    /// which otherwise looks exactly like the user going to another app. The
+    /// panel belongs to every Space, so it should arrive on the new one rather
+    /// than being put away. A click on another app on the same Space still
+    /// dismisses it.
+    private func installSpaceChangeMonitor() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(spaceDidChange(_:)),
+            name: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func spaceDidChange(_ notification: Notification) {
+        // A change while the panel is hidden cannot have dismissed anything, and
+        // recording it would make the next app switch fall inside the grace
+        // window for no reason.
+        guard let window, window.isVisible else { return }
+        lastSpaceChange = Date()
+        cancelPendingDeactivationHide()
+    }
+
+    private func cancelPendingDeactivationHide() {
+        guard let pendingDeactivationHide else { return }
+        pendingDeactivationHide.cancel()
+        self.pendingDeactivationHide = nil
+        Diag.log("kept panel open (space changed)")
+    }
+
+    @objc private func appDidResignActive(_ notification: Notification) {
+        // `window.isVisible`, not `isVisible`: a Space switch can make the panel
+        // momentarily report that it is not on the active one, and this is
+        // exactly the case where it must stay put rather than be missed.
+        guard let window, window.isVisible else { return }
+
+        // A Space change that has already completed is not the user leaving the
+        // panel. This is the common path: the notification arrives first.
+        guard Date().timeIntervalSince(lastSpaceChange) > spaceChangeGrace else {
+            Diag.log("kept panel open (space changed)")
+            return
+        }
+
+        // It can also arrive just after deactivation, so wait one beat before
+        // hiding. A real app switch has no Space change to cancel it, and the
+        // wait is short enough not to read as the panel staying put.
+        pendingDeactivationHide?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDeactivationHide = nil
+            if Date().timeIntervalSince(self.lastSpaceChange) <= self.spaceChangeGrace {
+                Diag.log("kept panel open (space changed)")
+                return
+            }
+            self.hide(restoringFocus: false, reason: "app deactivated")
+        }
+        pendingDeactivationHide = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
     /// The field editor behind the prompt, but only while the prompt actually
     /// holds the keyboard.
     ///
@@ -131,6 +262,11 @@ final class PanelController {
     }
 
     func show() {
+        // A deactivation hide that is still waiting must not take down a panel
+        // the user has just asked for again.
+        pendingDeactivationHide?.cancel()
+        pendingDeactivationHide = nil
+
         // Always come back to a clean "add a task" prompt, never to whatever
         // screen or selection was live when the panel was last hidden.
         model.resetToInput()
@@ -210,7 +346,27 @@ final class PanelController {
         }
     }
 
+    /// Closes the panel at the user's request — Escape, the close hook, the
+    /// hotkey. These paths hand focus back the way they always have.
     func hide() {
+        hide(restoringFocus: true, reason: "explicit")
+    }
+
+    /// The one way the panel is put away.
+    ///
+    /// Click-away and app-switch dismissal differ only in whether focus should be
+    /// returned to the app we came from: when the user has already given focus
+    /// away, activating `todo` again would be fighting the click that dismissed the
+    /// panel. Everything else — committing an open edit, disarming the recorder,
+    /// dropping unused sub-task rows — has to happen on every route.
+    private func hide(restoringFocus: Bool, reason: String) {
+        guard !isHiding else { return }
+        guard let window, window.isVisible else { return }
+
+        isHiding = true
+        defer { isHiding = false }
+        Diag.log("hide (\(reason))")
+
         // A recorder that is still armed must be disarmed here. The capture
         // view asks for the keyboard a runloop turn after it is armed, so if
         // the panel is hidden in that window it was never first responder and
@@ -232,15 +388,16 @@ final class PanelController {
             store.collapseIfChildless(id: parent)
         }
 
-        guard let window else { return }
         window.orderOut(nil)
         window.resignKey()
 
-        // Hand focus back to whatever was in front. `NSApp.hide` would also
-        // work but it changes the app's own visibility state, which an agent
-        // app has no use for.
-        NSApp.keyWindow?.makeFirstResponder(nil)
-        NSApp.activate(ignoringOtherApps: false)
+        if restoringFocus {
+            // Hand focus back to whatever was in front. `NSApp.hide` would also
+            // work but it changes the app's own visibility state, which an agent
+            // app has no use for.
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            NSApp.activate(ignoringOtherApps: false)
+        }
     }
 
     // MARK: - Window
