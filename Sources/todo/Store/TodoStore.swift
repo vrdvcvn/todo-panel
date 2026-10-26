@@ -39,11 +39,13 @@ final class TodoStore: ObservableObject {
         directoryURL().appendingPathComponent("todos.json")
     }
 
-    /// Open items first, then completed — and both groups newest first, so the
-    /// thing you just touched is the one you can see.
+    /// Open items first, then completed — and within each group pinned tasks
+    /// first, then newest first, so the thing you just touched is the one you
+    /// can see.
     ///
     /// "Newest" is per group: an open task by when you wrote it, a finished one
-    /// by when you ticked it.
+    /// by when you ticked it. A pin overrides only that, not the group: ticking
+    /// a pinned task still sinks it into the finished group.
     ///
     /// The tie-break matters. Ticking several at once gives them all the same
     /// `completedAt`, and a comparator with nothing to separate them leaves the
@@ -65,26 +67,39 @@ final class TodoStore: ObservableObject {
     /// write down in order — "buy bananas, then bread" — and sorting it
     /// newest-first turned a shopping list upside down, so the item you just
     /// added jumped above the ones before it.
+    ///
+    /// Pinned sub-tasks still come first, and `id` is the last word: the file is
+    /// hand-editable, so two tasks can share a timestamp and the order between
+    /// them has to be the same on every render.
     private static func oldestFirst(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
         if lhs.done != rhs.done { return !lhs.done }
+        if lhs.pinned != rhs.pinned { return lhs.pinned }
         if lhs.done {
             let left = lhs.completedAt ?? lhs.createdAt
             let right = rhs.completedAt ?? rhs.createdAt
             if left != right { return left < right }
         }
-        return lhs.createdAt < rhs.createdAt
+        if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+        return lhs.id.uuidString < rhs.id.uuidString
     }
 
-    /// Open before done, then newest first, with `createdAt` breaking ties so
-    /// a batch ticked in one go keeps the order it was already in.
+    /// Open before done, then pinned before unpinned, then newest first, with
+    /// `createdAt` breaking ties so a batch ticked in one go keeps the order it
+    /// was already in.
+    ///
+    /// `id` is the last word. The file is hand-editable, so two tasks can share
+    /// a timestamp; without a total order they would be free to swap between
+    /// renders.
     private static func newestFirst(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
         if lhs.done != rhs.done { return !lhs.done }
+        if lhs.pinned != rhs.pinned { return lhs.pinned }
         if lhs.done {
             let left = lhs.completedAt ?? lhs.createdAt
             let right = rhs.completedAt ?? rhs.createdAt
             if left != right { return left > right }
         }
-        return lhs.createdAt > rhs.createdAt
+        if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+        return lhs.id.uuidString > rhs.id.uuidString
     }
 
     /// Top-level tasks still to do.
@@ -534,6 +549,27 @@ final class TodoStore: ObservableObject {
             for index in items.indices where ids.contains(items[index].id) {
                 items[index].done = target
                 items[index].completedAt = target ? stamp : nil
+            }
+        }
+    }
+
+    func togglePinned(id: UUID) {
+        togglePinned(ids: [id])
+    }
+
+    /// Pins or unpins every given task, the same way `toggle(ids:)` ticks them:
+    /// decided by the first one, so a mixed selection moves together.
+    ///
+    /// Refuses on ids that are not on the list at all, so nothing is recorded
+    /// for a change that cannot happen. One `perform`, so a whole batch undoes
+    /// in one ⌘Z.
+    func togglePinned(ids: [UUID]) {
+        let wanted = ids.compactMap { id in items.first(where: { $0.id == id })?.pinned }
+        guard !wanted.isEmpty else { return }
+        let target = !wanted[0]
+        perform {
+            for index in items.indices where ids.contains(items[index].id) {
+                items[index].pinned = target
             }
         }
     }

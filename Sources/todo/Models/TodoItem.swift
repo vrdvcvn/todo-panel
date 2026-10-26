@@ -41,6 +41,9 @@ struct TodoItem: Codable, Identifiable, Equatable {
     /// "never opened" have to be different, and only `expanded` says which.
     var expanded: Bool
 
+    /// Pinned to the top of its group. See `TodoStore.newestFirst`.
+    var pinned: Bool
+
     init(
         id: UUID = UUID(),
         title: String,
@@ -48,7 +51,8 @@ struct TodoItem: Codable, Identifiable, Equatable {
         createdAt: Date = Date(),
         completedAt: Date? = nil,
         parentID: UUID? = nil,
-        expanded: Bool = false
+        expanded: Bool = false,
+        pinned: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -57,10 +61,11 @@ struct TodoItem: Codable, Identifiable, Equatable {
         self.completedAt = completedAt
         self.parentID = parentID
         self.expanded = expanded
+        self.pinned = pinned
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, done, createdAt, completedAt, parentID, expanded
+        case id, title, done, createdAt, completedAt, parentID, expanded, pinned
     }
 
     /// Tolerates files written before `completedAt` existed, and back-fills it
@@ -80,5 +85,6 @@ struct TodoItem: Codable, Identifiable, Equatable {
         if done, completedAt == nil { completedAt = createdAt }
         parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
         expanded = try container.decodeIfPresent(Bool.self, forKey: .expanded) ?? false
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
     }
 }
