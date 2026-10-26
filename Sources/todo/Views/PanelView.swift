@@ -446,6 +446,16 @@ struct PanelView: View {
 
             Spacer(minLength: 0)
 
+            if item.pinned {
+                // The marker says why this row is at the top. Presence is the
+                // state, the way it is for `>` and `v` — the row would otherwise
+                // be claiming its position by nothing at all.
+                Text("*")
+                    .font(Theme.monospaced)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 12, alignment: .trailing)
+            }
+
             // The disclosure sits at the far right, the way a tree view puts it,
             // and only on a task that actually has something underneath.
             if expandable {
@@ -524,6 +534,9 @@ struct PanelView: View {
                     toggleExpanded(item)
                 }
             }
+            Button(item.pinned ? "unpin" : "pin to top") {
+                store.togglePinned(ids: [item.id])
+            }
             Divider()
             Button("delete", role: .destructive) { delete(id: item.id) }
         }
@@ -587,11 +600,12 @@ struct PanelView: View {
 
     /// What is outstanding.
     ///
-    /// Shows the finished count as soon as there are any, because that is the
-    /// moment they become something you want to throw away — and the hint
-    /// beside it is the only place the key that does it can be advertised.
+    /// The finished count lives in the hint now, beside the key that throws it
+    /// away. Saying it in both places was what pushed the footer past its width
+    /// once pinning was added, and `⇧⌫ clear 3 done` says the same thing in the
+    /// one place it is useful.
     private var countLabel: String {
-        store.doneCount > 0 ? "\(store.openCount) open · \(store.doneCount) done" : "\(store.openCount) open"
+        "\(store.openCount) open"
     }
 
     private var hint: String {
@@ -602,15 +616,14 @@ struct PanelView: View {
         // do, and each of them is written on a row. Enter and ⇧Enter mean
         // something new here, and neither is written anywhere.
         //
-        // The short form of the plan's wording, because the long one does not
-        // fit: measured at 11pt monospaced this row has 394pt for the count and
-        // the hint together, and "↵ sub task · ⇧↵ edit · tab · space · esc" plus
-        // "· ⇧⌫ clear done" is 462pt with a two-digit count — so `lineLimit(1)`
-        // would have clipped it, which is the bug the shortened form exists to
-        // avoid. This one is 374pt, which fits.
-        var text = "↵ sub · ⇧↵ edit · tab · esc"
+        // Measured at 11pt monospaced against the 396pt this row has for the
+        // count and the hint: 324.0pt with nothing finished, and 446.4pt with
+        // three done. The finished state is allowed to scale — at the 0.85
+        // floor it is 379.4pt, which fits, and the old done state was already
+        // scaling to 0.91.
+        var text = "↵ sub · ⇧↵ edit · tab · ⌥P pin · esc"
         if store.doneCount > 0 {
-            text += " · ⇧⌫ clear done"
+            text += " · ⇧⌫ clear \(store.doneCount) done"
         }
         return text
     }
@@ -789,6 +802,17 @@ struct PanelView: View {
         // they work from the prompt too. Select all is list-specific.
         if command, event.charactersIgnoringModifiers == "a" {
             model.selectAll(rowIDs)
+            return true
+        }
+
+        // ⌥P pins the selection to the top of its group. It sits above the
+        // modifier guard below — that guard is about combinations that belong
+        // to somebody else, and this one is ours.
+        if modifiers.contains(.option),
+           !command,
+           !modifiers.contains(.control),
+           event.charactersIgnoringModifiers == "p" {
+            togglePinSelection()
             return true
         }
 
@@ -1163,6 +1187,24 @@ struct PanelView: View {
             changed: ids,
             after: tasks.map(\.id)
         ))
+    }
+
+    /// ⌥P, on whatever is selected.
+    ///
+    /// The highlight stays on the pinned row rather than moving on the way it
+    /// does after a tick: a pin is a deliberate promotion, so the thing you
+    /// promoted is the thing you want to keep looking at. It only scrolls when
+    /// the row actually moved — scrolling a row that was already at the top is
+    /// the same unrequested jump the click path was fixed for.
+    private func togglePinSelection() {
+        let ids = selectedItems.map(\.id)
+        guard !ids.isEmpty, let focused = model.focusedRow else { return }
+        let before = rowIDs.firstIndex(of: focused)
+
+        store.togglePinned(ids: ids)
+
+        guard rowIDs.firstIndex(of: focused) != before else { return }
+        model.noteKeyboardMove(to: focused)
     }
 
     /// Takes an unused blank sub-task row away, leaving the branch and the
