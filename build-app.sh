@@ -9,6 +9,7 @@
 #
 #   ./build-app.sh            build into ./build
 #   ./build-app.sh --install  build, then copy to /Applications
+#   ./build-app.sh --universal  build into ./build for Apple Silicon and Intel
 
 set -euo pipefail
 
@@ -18,7 +19,7 @@ BUNDLE_ID="com.arda.todo"
 # to be a *different* bundle id, or AppKit and LaunchServices cannot tell it
 # apart from the app it is supposed to be launching.
 KEEPER_BUNDLE_ID="com.arda.todo-keep"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$ROOT/build"
@@ -32,7 +33,25 @@ die() { printf '\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
 command -v swift >/dev/null || die "swift not found (install Command Line Tools: xcode-select --install)"
 
 bold "▸ Compiling"
-swift build --package-path "$ROOT" -c release
+if [[ "${1:-}" == "--universal" ]]; then
+    # One build per architecture, joined with lipo. Passing both --arch flags to
+    # SwiftPM at once needs xcbuild, which only a full Xcode install has.
+    UNIVERSAL="$ROOT/.build/universal"
+    mkdir -p "$UNIVERSAL"
+    SLICES=()
+    for arch in arm64 x86_64; do
+        triple="$arch-apple-macosx14.0"
+        swift build --package-path "$ROOT" -c release --triple "$triple"
+        SLICES+=("$(swift build --package-path "$ROOT" -c release --triple "$triple" --show-bin-path)")
+    done
+    for name in "$APP_NAME" todo-keep; do
+        lipo -create "${SLICES[0]}/$name" "${SLICES[1]}/$name" -output "$UNIVERSAL/$name"
+    done
+    BINARY="$UNIVERSAL/$APP_NAME"
+    KEEPER="$UNIVERSAL/todo-keep"
+else
+    swift build --package-path "$ROOT" -c release
+fi
 
 [[ -f "$BINARY" ]] || die "expected binary at $BINARY but it is not there"
 [[ -f "$KEEPER" ]] || die "expected todo-keep at $KEEPER but it is not there"
