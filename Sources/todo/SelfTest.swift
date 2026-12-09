@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Collects the outcome of the self-test.
@@ -52,7 +53,17 @@ enum SelfTest {
         caret(r)
         resilience(r)
         dailyUse(r)
-        pinning(r)
+        starring(r)
+        reordering(r)
+        clearingFinished(r)
+        dataSafety(r)
+        emptiedBranch(r)
+        pasting(r)
+        comfort(r)
+        reminders(r)
+        words(r)
+
+        try? FileManager.default.removeItem(at: runDirectory)
 
         print("selftest: \(r.passed) passed, \(r.failures.count) failed")
         for failure in r.failures {
@@ -61,8 +72,13 @@ enum SelfTest {
         exit(r.failures.isEmpty ? 0 : 1)
     }
 
+    /// One directory per run, so the backups a store writes beside its file are
+    /// removed with it rather than piling up in the temporary folder.
+    private static let runDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("todo-selftest-run-\(UUID().uuidString)", isDirectory: true)
+
     private static func store() -> (TodoStore, URL) {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+        let url = runDirectory
             .appendingPathComponent("todo-selftest-\(UUID().uuidString).json")
         return (TodoStore(fileURL: url), url)
     }
@@ -1327,17 +1343,17 @@ enum SelfTest {
         }
     }
 
-    // MARK: - Pinning
+    // MARK: - Starring
 
-    /// A pin is a promotion inside a group, not a new creation date. The order
+    /// A star is a promotion inside a group, not a new creation date. The order
     /// is the part that is easy to get quietly wrong: it has to beat "newest
     /// first" without beating "open before done", and a file with two identical
     /// timestamps has to come out the same way every time.
-    private static func pinning(_ r: Results) {
-        // A file written before the field existed has no `pinned` key at all.
+    private static func starring(_ r: Results) {
+        // A file written before the field existed has no `starred` key at all.
         do {
             let url = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("todo-selftest-unpinned-\(UUID().uuidString).json")
+                .appendingPathComponent("todo-selftest-unstarred-\(UUID().uuidString).json")
             defer { try? FileManager.default.removeItem(at: url) }
             let legacy = """
             [{"id":"11111111-1111-1111-1111-111111111111","title":"old one",\
@@ -1348,8 +1364,34 @@ enum SelfTest {
             try! Data(legacy.utf8).write(to: url)
             let reopened = TodoStore(fileURL: url)
             reopened.load()
-            r.equal("pin: a file with no pinned key loads as unpinned",
-                    reopened.items.map(\.pinned), [false, false])
+            r.equal("star: a file with no starred key loads as unstarred",
+                    reopened.items.map(\.starred), [false, false])
+        }
+
+        // The flag was called "pinned" before the marker became a star. A file
+        // that still has the old key must keep its mark, and the next real
+        // change must write the new name rather than dropping the fact.
+        do {
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-oldstarred-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let legacy = """
+            [{"id":"66666666-6666-6666-6666-666666666666","title":"old starred",\
+            "done":false,"createdAt":"2026-01-01T00:00:00Z","pinned":true}]
+            """
+            try! Data(legacy.utf8).write(to: url)
+
+            let reopened = TodoStore(fileURL: url)
+            reopened.load()
+            r.check("star: the old pinned key loads as starred",
+                    reopened.items.first?.starred == true)
+
+            reopened.add("another")
+            let json = try! String(contentsOf: url, encoding: .utf8)
+            r.check("star: after a change the file writes the new key",
+                    json.contains("\"starred\""))
+            r.check("star: and no longer writes the old one",
+                    !json.contains("\"pinned\""))
         }
 
         do {
@@ -1357,15 +1399,15 @@ enum SelfTest {
             defer { try? FileManager.default.removeItem(at: url) }
             s.add("a")
             s.add("b")
-            r.check("pin: nothing starts pinned", s.items.allSatisfy { !$0.pinned })
+            r.check("star: nothing starts starred", s.items.allSatisfy { !$0.starred })
 
             let first = s.items[0].id
-            s.togglePinned(id: first)
-            r.check("pin: ⌥P sets the flag",
-                    s.items.first { $0.id == first }?.pinned == true)
+            s.toggleStarred(id: first)
+            r.check("star: ⌥S sets the flag",
+                    s.items.first { $0.id == first }?.starred == true)
         }
 
-        // A pin is a promotion, not a new creation date: it has to beat a task
+        // A star is a promotion, not a new creation date: it has to beat a task
         // written later, and one undo has to put both the flag and the order
         // back.
         do {
@@ -1377,18 +1419,18 @@ enum SelfTest {
             let older = s.items.first { $0.title == "older" }!.id
             let before = s.visibleItems.map(\.title)
 
-            s.togglePinned(id: older)
-            r.equal("pin: a pinned task sorts above a newer unpinned one",
+            s.toggleStarred(id: older)
+            r.equal("star: a starred task sorts above a newer unstarred one",
                     s.visibleItems.map(\.title), ["older", "newer"])
 
             s.undo()
-            r.check("pin: one undo removes the pin and restores the order",
-                    s.items.first { $0.id == older }?.pinned == false
+            r.check("star: one undo removes the star and restores the order",
+                    s.items.first { $0.id == older }?.starred == false
                         && s.visibleItems.map(\.title) == before)
         }
 
-        // Pinned tasks are still ordered among themselves by the group's own
-        // rule, not by when they were pinned.
+        // Starred tasks are still ordered among themselves by the group's own
+        // rule, not by when they were starred.
         do {
             let (s, url) = store()
             defer { try? FileManager.default.removeItem(at: url) }
@@ -1399,13 +1441,13 @@ enum SelfTest {
             let oldest = s.items.first { $0.title == "oldest" }!.id
             let newest = s.items.first { $0.title == "newest" }!.id
 
-            s.togglePinned(id: oldest)
-            s.togglePinned(id: newest)
-            r.equal("pin: several pinned tasks keep newest-first among themselves",
+            s.toggleStarred(id: oldest)
+            s.toggleStarred(id: newest)
+            r.equal("star: several starred tasks keep newest-first among themselves",
                     s.visibleItems.map(\.title), ["newest", "oldest", "middle"])
         }
 
-        // Unpinning is not "put it back where it was pinned": the task returns
+        // Unstarring is not "put it back where it was starred": the task returns
         // to the place its creation time gives it.
         do {
             let (s, url) = store()
@@ -1416,13 +1458,13 @@ enum SelfTest {
             }
             let oldest = s.items.first { $0.title == "a" }!.id
 
-            s.togglePinned(id: oldest)
-            s.togglePinned(id: oldest)
-            r.equal("pin: unpinning returns a task to creation order",
+            s.toggleStarred(id: oldest)
+            s.toggleStarred(id: oldest)
+            r.equal("star: unstarring returns a task to creation order",
                     s.visibleItems.map(\.title), ["c", "b", "a"])
         }
 
-        // A pin moves a task inside its group, never across the open/done line.
+        // A star moves a task inside its group, never across the open/done line.
         do {
             let (s, url) = store()
             defer { try? FileManager.default.removeItem(at: url) }
@@ -1437,9 +1479,9 @@ enum SelfTest {
             s.toggle(id: old)
             Thread.sleep(forTimeInterval: 0.004)
             s.toggle(id: new)
-            s.togglePinned(id: old)
+            s.toggleStarred(id: old)
 
-            r.equal("pin: a pinned done task sits above other done tasks but below every open task",
+            r.equal("star: a starred done task sits above other done tasks but below every open task",
                     s.visibleItems.map(\.title), ["open", "done old", "done new"])
         }
 
@@ -1448,21 +1490,21 @@ enum SelfTest {
         do {
             let (s, url) = store()
             defer { try? FileManager.default.removeItem(at: url) }
-            s.add("pinned")
+            s.add("starred")
             Thread.sleep(forTimeInterval: 0.004)
             s.add("plain")
-            let pinned = s.items.first { $0.title == "pinned" }!.id
+            let starredID = s.items.first { $0.title == "starred" }!.id
             let plain = s.items.first { $0.title == "plain" }!.id
-            s.togglePinned(id: pinned)
+            s.toggleStarred(id: starredID)
 
-            // First id is the unpinned one, so the batch pins both.
-            s.togglePinned(ids: [plain, pinned])
-            let bothPinned = s.items.allSatisfy(\.pinned)
+            // First id is the unstarred one, so the batch stars both.
+            s.toggleStarred(ids: [plain, starredID])
+            let bothStarred = s.items.allSatisfy(\.starred)
             s.undo()
-            r.check("pin: a mixed selection moves together in one undo step",
-                    bothPinned
-                        && s.items.first { $0.id == pinned }?.pinned == true
-                        && s.items.first { $0.id == plain }?.pinned == false)
+            r.check("star: a mixed selection moves together in one undo step",
+                    bothStarred
+                        && s.items.first { $0.id == starredID }?.starred == true
+                        && s.items.first { $0.id == plain }?.starred == false)
         }
 
         // Nothing on the list means nothing to record.
@@ -1471,12 +1513,12 @@ enum SelfTest {
             defer { try? FileManager.default.removeItem(at: url) }
             s.add("a")
             s.undo()
-            s.togglePinned(ids: [UUID()])
-            r.check("pin: pinning ids that are not on the list costs no history",
+            s.toggleStarred(ids: [UUID()])
+            r.check("star: starring ids that are not on the list costs no history",
                     !s.canUndo)
         }
 
-        // A pin on a sub-task stays inside its parent's list, and does not
+        // A star on a sub-task stays inside its parent's list, and does not
         // close or finish the parent.
         do {
             let (s, url) = store()
@@ -1488,10 +1530,10 @@ enum SelfTest {
                 Thread.sleep(forTimeInterval: 0.004)
             }
             let second = s.items.first { $0.title == "second" }!.id
-            s.togglePinned(id: second)
+            s.toggleStarred(id: second)
 
             let branch = s.branches.first { $0.item.id == parent }
-            r.check("pin: a pinned sub-task sorts to the top of its parent's children and leaves it open",
+            r.check("star: a starred sub-task sorts to the top of its parent's children and leaves it open",
                     branch?.children.map(\.item.title) == ["second", "first"]
                         && branch?.item.expanded == true
                         && branch?.item.done == false)
@@ -1520,6 +1562,655 @@ enum SelfTest {
             second.load()
             r.equal("sort: two tasks with the same createdAt load in the same order",
                     first.visibleItems.map(\.title), second.visibleItems.map(\.title))
+        }
+    }
+
+    // MARK: - Reordering
+
+    private static func reordering(_ r: Results) {
+        // The basic move, and the guarantee that it is one user action.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            for title in ["oldest", "middle", "newest"] {
+                s.add(title)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let newest = s.items.first { $0.title == "newest" }!.id
+
+            r.equal("reorder: a fresh list is still newest first",
+                    s.visibleItems.map(\.title), ["newest", "middle", "oldest"])
+            r.check("reorder: a row can move down", s.move(id: newest, toSectionIndex: 2))
+            r.equal("reorder: and lands at the bottom",
+                    s.visibleItems.map(\.title), ["middle", "oldest", "newest"])
+
+            s.undo()
+            r.equal("reorder: one undo puts it back",
+                    s.visibleItems.map(\.title), ["newest", "middle", "oldest"])
+        }
+
+        // Up, and the two ways a move can be a no-op. Neither may spend a ⌘Z.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("lower")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("upper")
+            let lower = s.items.first { $0.title == "lower" }!.id
+            let upper = s.items.first { $0.title == "upper" }!.id
+
+            r.check("reorder: a row can move up", s.move(id: lower, toSectionIndex: 0))
+            r.equal("reorder: and lands at the top",
+                    s.visibleItems.map(\.title), ["lower", "upper"])
+
+            s.load()
+            r.check("reorder: moving the top row up is refused",
+                    !s.move(id: lower, toSectionIndex: -1))
+            r.check("reorder: moving the bottom row down is refused",
+                    !s.move(id: upper, toSectionIndex: 2))
+            r.check("reorder: a refused move costs no undo step", !s.canUndo)
+        }
+
+        // A star is a section. An unstarred row cannot cross it, and a finished
+        // row is not reorderable at all.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            for title in ["oldest", "middle", "newest"] {
+                s.add(title)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let oldest = s.items.first { $0.title == "oldest" }!.id
+            let middle = s.items.first { $0.title == "middle" }!.id
+            let newest = s.items.first { $0.title == "newest" }!.id
+
+            s.toggleStarred(id: oldest)
+            r.equal("reorder: a star still floats above the rest",
+                    s.visibleItems.map(\.title), ["oldest", "newest", "middle"])
+            r.equal("reorder: the unstarred section skips the starred row",
+                    s.reorderableSiblings(of: newest).count, 2)
+            r.check("reorder: an unstarred row cannot jump into the starred group",
+                    !s.move(id: newest, toSectionIndex: -1))
+            r.check("reorder: and the starred group is untouched",
+                    s.visibleItems.map(\.title) == ["oldest", "newest", "middle"])
+
+            s.toggle(id: middle)
+            r.check("reorder: a finished row has nowhere to move", !s.canMove(id: middle))
+            r.check("reorder: and a move is refused",
+                    !s.move(id: middle, toSectionIndex: 0))
+        }
+
+        // Sub-tasks move among their own siblings and nowhere else.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("parent")
+            let parent = s.items.first!.id
+            for title in ["first", "second", "third"] {
+                s.addSubtask(title, under: parent)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let third = s.items.first { $0.title == "third" }!.id
+
+            r.equal("reorder: sub-tasks start oldest first",
+                    s.branches.first?.children.map(\.item.title),
+                    ["first", "second", "third"])
+            r.check("reorder: a sub-task can move up", s.move(id: third, toSectionIndex: 0))
+            r.equal("reorder: and stays inside its parent",
+                    s.branches.first?.children.map(\.item.title),
+                    ["third", "first", "second"])
+            r.check("reorder: a parent alone at the top cannot move",
+                    !s.canMove(id: parent))
+        }
+
+        // A moved parent takes its branch with it, and a new task still arrives
+        // at the top after the list has been reordered by hand.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("one")
+            let one = s.items.first!.id
+            s.addSubtask("kid", under: one)
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("two")
+
+            r.check("reorder: a parent can move", s.move(id: one, toSectionIndex: 0))
+            r.equal("reorder: the branch moves as one",
+                    s.branches.map(\.item.title), ["one", "two"])
+            r.equal("reorder: and keeps its sub-tasks",
+                    s.branches.first { $0.item.id == one }?.children.map(\.item.title),
+                    ["kid"])
+
+            s.add("brand new")
+            Thread.sleep(forTimeInterval: 0.004)
+            r.equal("reorder: a new task still arrives first after a manual order",
+                    s.branches.map(\.item.title), ["brand new", "one", "two"])
+        }
+
+        // Sub-tasks keep the same promise at the bottom of their parent.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("parent")
+            let parent = s.items.first!.id
+            for title in ["first", "second", "third"] {
+                s.addSubtask(title, under: parent)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let third = s.items.first { $0.title == "third" }!.id
+            s.move(id: third, toSectionIndex: 0)
+            s.addSubtask("fourth", under: parent)
+            Thread.sleep(forTimeInterval: 0.004)
+
+            r.equal("reorder: a new sub-task still arrives last after a manual order",
+                    s.branches.first?.children.map(\.item.title),
+                    ["third", "first", "second", "fourth"])
+        }
+
+        // The order is a property of the list, not of this run of the process.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("a")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("b")
+            Thread.sleep(forTimeInterval: 0.004)
+            s.add("c")
+            let c = s.items.first { $0.title == "c" }!.id
+            s.move(id: c, toSectionIndex: 0)
+            let before = s.visibleItems.map(\.title)
+
+            let reopened = TodoStore(fileURL: url)
+            reopened.load()
+            r.equal("reorder: the order survives a reload",
+                    reopened.visibleItems.map(\.title), before)
+            r.check("reorder: and the key is written to the file",
+                    try! String(contentsOf: url, encoding: .utf8).contains("\"sortKey\""))
+        }
+
+        // A list written before the field existed keeps the old order, and is
+        // not rewritten just for having been read.
+        do {
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-reorder-legacy-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let legacy = """
+            [{"id":"11111111-1111-1111-1111-111111111111","title":"old one",\
+            "done":false,"createdAt":"2026-01-01T00:00:00Z"},
+            {"id":"22222222-2222-2222-2222-222222222222","title":"old two",\
+            "done":false,"createdAt":"2026-01-02T00:00:00Z"}]
+            """
+            try! Data(legacy.utf8).write(to: url)
+
+            let s = TodoStore(fileURL: url)
+            s.load()
+            r.equal("reorder: a file with no keys keeps its newest-first order",
+                    s.visibleItems.map(\.title), ["old two", "old one"])
+            r.check("reorder: and reading it does not add keys to the file",
+                    !(try! String(contentsOf: url, encoding: .utf8).contains("sortKey")))
+
+            let one = s.items.first { $0.title == "old one" }!.id
+            r.check("reorder: a legacy row can still be moved",
+                    s.move(id: one, toSectionIndex: 0))
+            r.equal("reorder: and the move lands",
+                    s.visibleItems.map(\.title), ["old one", "old two"])
+            r.check("reorder: the next real change writes the keys",
+                    try! String(contentsOf: url, encoding: .utf8).contains("sortKey"))
+        }
+
+        // Sub-tasks in a legacy file keep their oldest-first order too.
+        do {
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-reorder-children-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let legacy = """
+            [{"id":"33333333-3333-3333-3333-333333333333","title":"parent",\
+            "done":false,"createdAt":"2026-01-03T00:00:00Z"},
+            {"id":"44444444-4444-4444-4444-444444444444","title":"first",\
+            "done":false,"createdAt":"2026-01-01T00:00:00Z",\
+            "parentID":"33333333-3333-3333-3333-333333333333"},
+            {"id":"55555555-5555-5555-5555-555555555555","title":"second",\
+            "done":false,"createdAt":"2026-01-02T00:00:00Z",\
+            "parentID":"33333333-3333-3333-3333-333333333333"}]
+            """
+            try! Data(legacy.utf8).write(to: url)
+
+            let s = TodoStore(fileURL: url)
+            s.load()
+            r.equal("reorder: legacy sub-tasks keep their oldest-first order",
+                    s.branches.first?.children.map(\.item.title),
+                    ["first", "second"])
+        }
+
+        // Fractional keys run out of room eventually. The move has to close the
+        // gap rather than silently do nothing.
+        do {
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("todo-selftest-reorder-gap-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let a = UUID()
+            let b = UUID()
+            let c = UUID()
+            let list = [
+                TodoItem(id: a, title: "a", createdAt: Date(timeIntervalSince1970: 100), sortKey: 0),
+                TodoItem(id: b, title: "b", createdAt: Date(timeIntervalSince1970: 200), sortKey: 0.0000000001),
+                TodoItem(id: c, title: "c", createdAt: Date(timeIntervalSince1970: 300), sortKey: 0.0000000002),
+            ]
+            try! JSONEncoder.todo.encode(list).write(to: url)
+
+            let s = TodoStore(fileURL: url)
+            s.load()
+            r.check("reorder: a row can move into a closed fractional gap",
+                    s.move(id: c, toSectionIndex: 1))
+            r.equal("reorder: and the whole group is renumbered to make room",
+                    s.visibleItems.map(\.title), ["a", "c", "b"])
+        }
+
+        // The two pure functions the gesture is built on.
+        do {
+            let ids = (0..<4).map { _ in UUID() }
+            r.equal("reorder: section math moves forward",
+                    Reorder.section(ids, moving: ids[0], to: 2),
+                    [ids[1], ids[2], ids[0], ids[3]])
+            r.equal("reorder: section math moves backward",
+                    Reorder.section(ids, moving: ids[3], to: 0),
+                    [ids[3], ids[0], ids[1], ids[2]])
+            r.equal("reorder: section math clamps past the end",
+                    Reorder.section(ids, moving: ids[1], to: 99),
+                    [ids[0], ids[2], ids[3], ids[1]])
+
+            let a = UUID(), b = UUID(), c = UUID()
+            let frames = [
+                a: CGRect(x: 0, y: 0, width: 100, height: 30),
+                b: CGRect(x: 0, y: 30, width: 100, height: 30),
+                c: CGRect(x: 0, y: 60, width: 100, height: 30),
+            ]
+            let section = [a, b, c]
+
+            // Moving `b`; its own frame is the gap and must be ignored. `a` is
+            // 0–30, `c` is 60–90, and the old `b` slot (30–60) is the hole.
+            r.equal("drop: the top half of the first row means before it",
+                    Reorder.targetIndex(
+                        pointerY: 10, section: section, moving: b, frames: frames, currentTarget: 1
+                    ),
+                    0)
+            r.equal("drop: the bottom half of the first row means after it",
+                    Reorder.targetIndex(
+                        pointerY: 20, section: section, moving: b, frames: frames, currentTarget: 0
+                    ),
+                    1)
+            r.equal("drop: the top half of the last row means before it",
+                    Reorder.targetIndex(
+                        pointerY: 70, section: section, moving: b, frames: frames, currentTarget: 2
+                    ),
+                    1)
+            r.equal("drop: the bottom half of the last row means after it",
+                    Reorder.targetIndex(
+                        pointerY: 80, section: section, moving: b, frames: frames, currentTarget: 1
+                    ),
+                    2)
+            r.equal("drop: a pointer in the gap keeps the target where it was",
+                    Reorder.targetIndex(
+                        pointerY: 40, section: section, moving: b, frames: frames, currentTarget: 2
+                    ),
+                    2)
+            r.equal("drop: a pointer over a row outside the section keeps the target",
+                    Reorder.targetIndex(
+                        pointerY: 200, section: section, moving: b, frames: frames, currentTarget: 0
+                    ),
+                    0)
+        }
+    }
+
+    // MARK: - Clearing finished tasks
+
+    private static func clearingFinished(_ r: Results) {
+        // Ticking a parent leaves its sub-tasks alone, so "clear finished" must
+        // not take an outstanding one with it.
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let parent = s.add("trip")!
+            s.addSubtask("passport", under: parent)
+            s.addSubtask("tickets", under: parent)
+            s.toggle(id: s.items.first { $0.title == "tickets" }!.id)
+            s.toggle(id: parent)
+
+            r.equal("clear: the count is what will actually go", s.clearableCount, 1)
+            s.clearCompleted()
+            r.equal("clear: a finished task keeps its open sub-task",
+                    titles(s), ["passport", "trip"])
+            r.equal("clear: and nothing is left to clear", s.clearableCount, 0)
+        }
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let parent = s.add("trip")!
+            s.addSubtask("passport", under: parent)
+            s.toggle(ids: s.items.map(\.id))
+            r.equal("clear: a wholly finished branch is counted in full", s.clearableCount, 2)
+            s.clearCompleted()
+            r.check("clear: and goes in full", s.items.isEmpty)
+        }
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let parent = s.add("trip")!
+            s.addSubtask("passport", under: parent)
+            s.toggle(id: s.items.first { $0.title == "passport" }!.id)
+            r.equal("clear: a finished sub-task under open work is offered", s.clearableCount, 1)
+        }
+    }
+
+    // MARK: - Data safety
+
+    private static func dataSafety(_ r: Results) {
+        let files = FileManager.default
+
+        func folder(_ name: String) -> URL {
+            let url = runDirectory.appendingPathComponent(name, isDirectory: true)
+            try? files.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        func names(_ url: URL) -> [String] {
+            ((try? files.contentsOfDirectory(atPath: url.path)) ?? []).sorted()
+        }
+
+        do {
+            let dir = folder("corrupt")
+            let url = dir.appendingPathComponent("todos.json")
+            try? Data("not json".utf8).write(to: url)
+            let s = TodoStore(fileURL: url)
+            s.load()
+            let kept = names(dir).first { $0.hasPrefix("todos-corrupt-") }
+            r.check("safety: a corrupt list is set aside beside the original", kept != nil)
+            r.check("safety: and the user is told where",
+                    s.problem?.contains(kept ?? "missing") == true)
+            s.add("a")
+            r.check("safety: a later save does not hide that", s.problem != nil)
+            s.dismissProblem()
+            r.check("safety: the warning can be dismissed", s.problem == nil)
+        }
+
+        // A file that cannot be moved aside must not be written over.
+        do {
+            let url = folder("stuck").appendingPathComponent("todos.json")
+            try? Data("not json".utf8).write(to: url)
+            try? files.setAttributes([.immutable: true], ofItemAtPath: url.path)
+            let s = TodoStore(fileURL: url)
+            s.load()
+            try? files.setAttributes([.immutable: false], ofItemAtPath: url.path)
+            s.add("a")
+            r.equal("safety: an unreadable list that cannot be moved is left alone",
+                    try? String(contentsOf: url, encoding: .utf8), "not json")
+            r.check("safety: and the user is told nothing is being saved",
+                    s.problem?.contains("not being saved") == true)
+        }
+
+        do {
+            let dir = folder("readonly")
+            let url = dir.appendingPathComponent("todos.json")
+            let s = TodoStore(fileURL: url)
+            try? files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+            s.add("a")
+            r.check("safety: a failed save is reported", s.problem != nil)
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            s.add("b")
+            r.check("safety: and the report goes once saving works", s.problem == nil)
+        }
+
+        do {
+            let dir = folder("backups")
+            let url = dir.appendingPathComponent("todos.json")
+            let backups = dir.appendingPathComponent("backups")
+            var day = 0
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let s = TodoStore(fileURL: url, now: {
+                start.addingTimeInterval(Double(day) * 86_400)
+            })
+
+            s.add("a")
+            r.equal("backup: nothing to keep before the first save", names(backups).count, 0)
+            let before = try? Data(contentsOf: url)
+            s.add("b")
+            s.add("c")
+            r.equal("backup: one copy a day", names(backups).count, 1)
+            let copy = names(backups).first.map { backups.appendingPathComponent($0) }
+            r.check("backup: of the list as it was before that day's first change",
+                    copy.flatMap { try? Data(contentsOf: $0) } == before)
+
+            let first = names(backups).first
+            for next in 1...9 {
+                day = next
+                s.add("day \(next)")
+            }
+            r.equal("backup: only a week is kept", names(backups).count, 7)
+            r.check("backup: the oldest go first", !names(backups).contains(first ?? ""))
+        }
+    }
+
+    // MARK: - Deleting the last sub-task
+
+    private static func emptiedBranch(_ r: Results) {
+        // Arrowing off a blank row into the list must forget the row. Left
+        // remembered, deleting the last sub-task looked like the caret's branch
+        // closing, and threw the keyboard up to the add-a-task bar.
+        let m = PanelModel()
+        let parent = UUID(), child = UUID(), next = UUID()
+        m.requestChildFocus(parent)
+        m.select(child)
+        m.enterList()
+        r.check("emptied: the list does not remember a blank row", m.focusedDraftParent == nil)
+
+        r.equal("emptied: the highlight goes to the parent",
+                m.selectionAfterChange(slot: 1, change: .deleted, changed: [child],
+                                       after: [parent, next], emptiedParent: parent),
+                parent)
+        r.equal("emptied: otherwise it keeps its slot",
+                m.selectionAfterChange(slot: 1, change: .deleted, changed: [child],
+                                       after: [parent, next], emptiedParent: nil),
+                next)
+    }
+
+    // MARK: - Pasting
+
+    private static func pasting(_ r: Results) {
+        r.equal("paste: one task per line, without list markers or blanks",
+                PastedLines.titles(in: "- milk\r\n\n  * eggs \n• tea\n- [ ] jam\n[x] ham\nplain"),
+                ["milk", "eggs", "tea", "jam", "ham", "plain"])
+        r.equal("paste: a hyphen inside a title stays",
+                PastedLines.titles(in: "-5 degrees\nre-order"), ["-5 degrees", "re-order"])
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.add("old")
+            r.equal("paste: says how many were added", s.addMany(["a", "b", "c"], under: nil), 3)
+            r.equal("paste: reads in the pasted order, above what was there",
+                    s.rows().map(\.item.title), ["a", "b", "c", "old"])
+            s.undo()
+            r.equal("paste: one undo takes the whole paste back", titles(s), ["old"])
+        }
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let parent = s.add("trip")!
+            s.addSubtask("first", under: parent)
+            s.addMany(["second", "third"], under: parent)
+            r.equal("paste: into a sub-task row appends sub-tasks",
+                    s.rows().map(\.item.title), ["trip", "first", "second", "third"])
+        }
+    }
+
+    // MARK: - Comfort
+
+    private static func comfort(_ r: Results) {
+        r.equal("notice: one task", PanelModel.deletedNotice(1), "deleted 1 task · ⌘Z to undo")
+        r.equal("notice: several", PanelModel.deletedNotice(3), "deleted 3 tasks · ⌘Z to undo")
+
+        let name = "todo-selftest-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let m = PanelModel(defaults: defaults)
+        r.check("look: normal text and height to begin with",
+                m.textSize == .normal && !m.tallPanel)
+        m.textSize = m.textSize.next
+        m.tallPanel = true
+        r.check("look: a larger size scales the text", Theme.scale > 1)
+        let again = PanelModel(defaults: defaults)
+        r.check("look: both choices are remembered",
+                again.textSize == .large && again.tallPanel)
+        r.check("look: the sizes go round",
+                TextSize.larger.next == .normal)
+        m.textSize = .normal
+        m.tallPanel = false
+
+        m.showingHelp = true
+        m.resetToInput()
+        r.check("help: reopening the panel starts without it", !m.showingHelp)
+    }
+
+    // MARK: - Reminders
+
+    private static var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    private static func at(_ y: Int, _ mo: Int, _ d: Int, _ h: Int = 0, _ mi: Int = 0) -> Date {
+        utc.date(from: DateComponents(year: y, month: mo, day: d, hour: h, minute: mi))!
+    }
+
+    /// Thursday 10 December 2026, noon.
+    private static var noon: Date { at(2026, 12, 10, 12) }
+
+    private static func reminders(_ r: Results) {
+        func stamp(_ date: Date, allDay: Bool = false) -> String {
+            let s = Reminder(date: date, allDay: allDay).stamp(now: noon, calendar: utc)
+            return "\(s.top) \(s.bottom)"
+        }
+        r.equal("stamp: today", stamp(at(2026, 12, 10, 17)), "17:00 TODAY")
+        r.equal("stamp: tomorrow", stamp(at(2026, 12, 11, 9)), "09:00 TMRW")
+        r.equal("stamp: within a week", stamp(at(2026, 12, 14, 20)), "20:00 MON")
+        r.equal("stamp: further off", stamp(at(2026, 12, 25, 14)), "14:00 25/12")
+        r.equal("stamp: yesterday is a date", stamp(at(2026, 12, 9, 14)), "14:00 09/12")
+        r.equal("stamp: date only, today", stamp(at(2026, 12, 10), allDay: true), "10/12 TODAY")
+        r.equal("stamp: date only, later", stamp(at(2026, 12, 25), allDay: true), "25/12 FRI")
+        r.equal("stamp: date only, next year", stamp(at(2027, 1, 23), allDay: true), "23/01 2027")
+
+        let day = Reminder(date: at(2026, 12, 10), allDay: true)
+        r.equal("reminder: a day notifies at nine", day.fireDate(calendar: utc), at(2026, 12, 10, 9))
+        r.check("reminder: a day is not overdue during it", !day.isOverdue(now: noon, calendar: utc))
+        r.check("reminder: but is the next", day.isOverdue(now: at(2026, 12, 11), calendar: utc))
+        r.check("reminder: a passed time is overdue",
+                Reminder(date: at(2026, 12, 10, 9), allDay: false).isOverdue(now: noon, calendar: utc))
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let id = s.add("football")!
+            let when = Reminder(date: at(2026, 12, 11, 17), allDay: false)
+            s.setReminder(when, id: id)
+            r.equal("store: the time is kept", s.items[0].reminder, when)
+            let again = TodoStore(fileURL: url)
+            again.load()
+            r.equal("store: and survives a restart", again.items.first?.reminder, when)
+            s.undo()
+            r.check("store: one undo takes it off", s.items[0].reminder == nil && s.items.count == 1)
+            r.check("store: words set it", s.setReminder(from: "tomorrow 5pm", id: id, now: noon, calendar: utc))
+            r.equal("store: to what they say", s.items[0].reminder, when)
+            r.check("store: nonsense is refused",
+                    !s.setReminder(from: "soonish", id: id, now: noon, calendar: utc))
+            r.equal("store: and changes nothing", s.items[0].reminder, when)
+            r.check("store: empty removes it", s.setReminder(from: "  ", id: id, now: noon, calendar: utc))
+            r.check("store: gone", s.items[0].reminder == nil)
+        }
+
+        do {
+            let m = PanelModel()
+            let id = UUID()
+            m.beginTiming(id: id, text: "25 dec")
+            r.check("field: the caret is in the time field", m.timing == id && m.focusedText == "25 dec")
+            r.check("field: so undo belongs to its text", m.isEditingTitle)
+            m.endTiming()
+            r.check("field: and leaves it", m.timing == nil && m.focusedText.isEmpty)
+        }
+
+        do {
+            let m = PanelModel()
+            let id = UUID()
+            m.ring(id, title: "exam")
+            m.ring(id, title: "exam")
+            r.equal("nudge: each ring shakes the time again", m.rings[id], 2)
+            r.equal("nudge: and the footer names the task", m.notice, "reminder: exam")
+        }
+
+        let open = TodoItem(title: "a", remindAt: at(2026, 12, 11, 17))
+        let past = TodoItem(title: "b", remindAt: at(2026, 12, 9, 17))
+        let done = TodoItem(title: "c", done: true, remindAt: at(2026, 12, 11, 17))
+        r.equal("notify: only open tasks still ahead are scheduled",
+                ReminderScheduler.planned([open, past, done, TodoItem(title: "d")],
+                                          now: noon, calendar: utc).map(\.title),
+                ["a"])
+    }
+
+    private static func words(_ r: Results) {
+        func read(_ text: String) -> String {
+            guard let m = WhenParser.split(text, now: noon, calendar: utc) else { return "-" }
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = utc.timeZone
+            f.dateFormat = m.reminder.allDay ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm"
+            return "\(m.title) @ \(f.string(from: m.reminder.date))"
+        }
+        let cases: [(String, String)] = [
+            ("tomorrow 5 pm football", "football @ 2026-12-11 17:00"),
+            ("football tomorrow 5pm", "football @ 2026-12-11 17:00"),
+            ("football at 17:30", "football @ 2026-12-10 17:30"),
+            ("standup 9:00", "standup @ 2026-12-11 09:00"),
+            ("pay rent friday", "pay rent @ 2026-12-11"),
+            ("gym thursday", "gym @ 2026-12-17"),
+            ("passport 25 dec", "passport @ 2026-12-25"),
+            ("passport dec 25 14:00", "passport @ 2026-12-25 14:00"),
+            ("insurance 23/01", "insurance @ 2027-01-23"),
+            ("tax 5 jan 2028", "tax @ 2028-01-05"),
+            ("tea in 2 hours", "tea @ 2026-12-10 14:00"),
+            ("yarın 17:00 futbol", "futbol @ 2026-12-11 17:00"),
+            ("rapor pazartesi", "rapor @ 2026-12-14"),
+            ("buy 5 eggs", "-"),
+            ("sat down", "-"),
+            ("tomorrow", "-"),
+            ("fix 31/02", "-"),
+            ("meet at 25:00", "-"),
+            ("plain task", "-"),
+        ]
+        for (text, expected) in cases {
+            r.equal("words: \(text)", read(text), expected)
+        }
+        let match = WhenParser.split("football tomorrow 5pm", now: noon, calendar: utc)
+        r.equal("words: marks what it read",
+                match.map { String("football tomorrow 5pm"[$0.range]) }, "tomorrow 5pm")
+        r.equal("words: the field takes short days",
+                WhenParser.when("fri 10am", now: noon, calendar: utc)?.date, at(2026, 12, 11, 10))
+        r.equal("words: and reads back what it wrote",
+                WhenParser.when(
+                    Reminder(date: at(2027, 1, 5, 14), allDay: false).editText(now: noon, calendar: utc),
+                    now: noon, calendar: utc)?.date,
+                at(2027, 1, 5, 14))
+
+        do {
+            let (s, url) = store()
+            defer { try? FileManager.default.removeItem(at: url) }
+            s.addMany(["milk tomorrow", "eggs"], under: nil, readingTimes: true)
+            r.equal("words: pasted lines are read too",
+                    s.rows().map(\.item.title), ["milk", "eggs"])
+            r.check("words: with their times",
+                    s.rows().first?.item.reminder?.allDay == true)
         }
     }
 }

@@ -6,6 +6,9 @@ import SwiftUI
 /// marker, and one red for errors. Nothing else — there is deliberately no
 /// second accent to drift out of step with it.
 enum Theme {
+    /// The chosen text size and panel height. Set by `PanelModel`.
+    static var scale: CGFloat = 1
+    static var tall = false
     static let background = Color(red: 0.055, green: 0.055, blue: 0.067)
     static let surface = Color(red: 0.082, green: 0.086, blue: 0.102)
     static let raised = Color(red: 0.125, green: 0.129, blue: 0.149)
@@ -15,7 +18,7 @@ enum Theme {
     /// row with the pointer.
     static let selection = Color(red: 0.145, green: 0.150, blue: 0.180)
     static let primary = Color(red: 0.85, green: 0.87, blue: 0.90)
-    static let dim = Color(red: 0.42, green: 0.45, blue: 0.50)
+    static let dim = Color(red: 0.55, green: 0.58, blue: 0.64)
     static let accent = Color(red: 0.35, green: 0.82, blue: 0.55)
     static let danger = Color(red: 0.98, green: 0.42, blue: 0.40)
 
@@ -35,9 +38,16 @@ enum Theme {
     /// one.
     static let panelBorder = border
 
-    static let monospaced = Font.system(size: 13.5, weight: .regular, design: .monospaced)
+    static var monospaced: Font { .system(size: 13.5 * scale, weight: .regular, design: .monospaced) }
     static let monospacedSmall = Font.system(size: 11, weight: .regular, design: .monospaced)
-    static let promptFont = Font.system(size: 14, weight: .medium, design: .monospaced)
+    static var promptFont: Font { .system(size: 14 * scale, weight: .medium, design: .monospaced) }
+
+    /// The ☆ / ★ marker on a row.
+    ///
+    /// The same size as the `v` disclosure marker it sits beside. A star glyph
+    /// at the row's text size still reads as a small mark; this is a marker in
+    /// the margin, not part of the title.
+    static var starFont: Font { monospaced }
 
     /// The row's text size as an AppKit font.
     ///
@@ -45,11 +55,11 @@ enum Theme {
     /// so that editing a task does not make its text jump. A row is 13.5pt
     /// regular and `PromptField` is 14pt medium, and the difference was visible
     /// every single time a typo was corrected.
-    static let rowFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    static var rowFont: NSFont { .monospacedSystemFont(ofSize: 13.5 * scale, weight: .regular) }
 
     /// Shared by every label in the settings popover, so the toggle and the
     /// shortcut rows are the same size rather than three different ones.
-    static let settingsLabel = Font.system(size: 12, weight: .regular, design: .monospaced)
+    static var settingsLabel: Font { .system(size: 12 * scale, weight: .regular, design: .monospaced) }
 
     /// Width of the leading marker column.
     ///
@@ -58,17 +68,18 @@ enum Theme {
     /// lands in a different place on every line. Both sit left-aligned inside
     /// this width, which puts `add a task`, every task title and the settings
     /// labels into one straight column.
-    static let markerWidth: CGFloat = 26
+    static var markerWidth: CGFloat { 26 * scale }
 
     /// How far each level of sub-task is indented.
     ///
     /// Wide enough to read as a level at a glance, narrow enough that a long
     /// title still has most of the panel's width to wrap into — the indent comes
     /// straight out of the same column the text has to fit in.
-    static let indentWidth: CGFloat = 18
+    static var indentWidth: CGFloat { 18 * scale }
 
     // AppKit equivalents, for the pieces SwiftUI does not draw.
     static let nsBackground = NSColor(red: 0.055, green: 0.055, blue: 0.067, alpha: 1)
+    static let nsAccent = NSColor(red: 0.35, green: 0.82, blue: 0.55, alpha: 1)
     static let nsPrimary = NSColor(red: 0.85, green: 0.87, blue: 0.90, alpha: 1)
-    static let nsDim = NSColor(red: 0.42, green: 0.45, blue: 0.50, alpha: 1)
+    static let nsDim = NSColor(red: 0.55, green: 0.58, blue: 0.64, alpha: 1)
 }

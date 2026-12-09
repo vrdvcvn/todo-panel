@@ -23,8 +23,33 @@ final class TodoStore: ObservableObject {
 
     private let fileURL: URL
 
-    init(fileURL: URL = TodoStore.defaultURL()) {
+    private let now: () -> Date
+
+    /// Something wrong with the data that the user has to be told about, or
+    /// `nil`. The panel draws it; the log alone is somewhere nobody looks.
+    var problem: String? { saveProblem ?? loadProblem }
+
+    /// A failure to write. Cleared by the next write that works.
+    @Published private var saveProblem: String?
+    /// What `load()` found. Stays until dismissed: a later successful save does
+    /// not make the old list come back.
+    @Published private var loadProblem: String?
+
+    /// Set when an unreadable list could not be moved out of the way. Writing
+    /// would then destroy the only copy of it.
+    private var savingBlocked = false
+
+    func dismissProblem() {
+        saveProblem = nil
+        loadProblem = nil
+    }
+
+    /// How many daily copies of the list are kept.
+    static let backupLimit = 7
+
+    init(fileURL: URL = TodoStore.defaultURL(), now: @escaping () -> Date = Date.init) {
         self.fileURL = fileURL
+        self.now = now
     }
 
     // MARK: - Locations
@@ -39,13 +64,18 @@ final class TodoStore: ObservableObject {
         directoryURL().appendingPathComponent("todos.json")
     }
 
-    /// Open items first, then completed — and within each group pinned tasks
-    /// first, then newest first, so the thing you just touched is the one you
-    /// can see.
+    /// Open items first, then completed — and within each group starred tasks
+    /// first, then the order the user put them in.
     ///
-    /// "Newest" is per group: an open task by when you wrote it, a finished one
-    /// by when you ticked it. A pin overrides only that, not the group: ticking
-    /// a pinned task still sinks it into the finished group.
+    /// "The order the user put them in" starts as creation order: an open task
+    /// is newest by when you wrote it, a finished one by when you ticked it. A
+    /// star overrides only the group, not the group's internal order, so ticking
+    /// a starred task still sinks it into the finished group.
+    ///
+    /// Finished tasks deliberately ignore `sortKey`: reordering is for the work
+    /// still ahead, and a done row stays ordered by when it was finished. The
+    /// key survives underneath, so unticking one returns it to the place it had
+    /// among its siblings rather than to a new place at the top.
     ///
     /// The tie-break matters. Ticking several at once gives them all the same
     /// `completedAt`, and a comparator with nothing to separate them leaves the
@@ -58,48 +88,64 @@ final class TodoStore: ObservableObject {
     /// This is a flat, un-nested list: sub-tasks sit next to their parent and
     /// `visibleRows` is what groups them for display.
     var visibleItems: [TodoItem] {
-        items.sorted(by: Self.newestFirst)
+        items.sorted(by: Self.topLevelOrder)
     }
 
-    /// Oldest first, for sub-tasks.
+    /// The order one level of the list is drawn in.
     ///
-    /// Deliberately the opposite of the top level. A sub-task list is a list you
-    /// write down in order — "buy bananas, then bread" — and sorting it
-    /// newest-first turned a shopping list upside down, so the item you just
-    /// added jumped above the ones before it.
+    /// Open before done, starred before unstarred, then `sortKey` for an open
+    /// task and `completedAt` for a finished one.
     ///
-    /// Pinned sub-tasks still come first, and `id` is the last word: the file is
-    /// hand-editable, so two tasks can share a timestamp and the order between
-    /// them has to be the same on every render.
-    private static func oldestFirst(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
+    /// `newestFallback` is only for rows that have no sort key at all — a file
+    /// written before reordering existed, read by a store that was never
+    /// `load()`ed. Top level used to be newest-first, sub-tasks oldest-first,
+    /// and that rule is kept so such a list still reads the way it used to.
+    private static func displayOrder(
+        _ lhs: TodoItem,
+        _ rhs: TodoItem,
+        newestFallback: Bool
+    ) -> Bool {
         if lhs.done != rhs.done { return !lhs.done }
-        if lhs.pinned != rhs.pinned { return lhs.pinned }
-        if lhs.done {
-            let left = lhs.completedAt ?? lhs.createdAt
-            let right = rhs.completedAt ?? rhs.createdAt
-            if left != right { return left < right }
-        }
-        if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-        return lhs.id.uuidString < rhs.id.uuidString
-    }
+        if lhs.starred != rhs.starred { return lhs.starred }
 
-    /// Open before done, then pinned before unpinned, then newest first, with
-    /// `createdAt` breaking ties so a batch ticked in one go keeps the order it
-    /// was already in.
-    ///
-    /// `id` is the last word. The file is hand-editable, so two tasks can share
-    /// a timestamp; without a total order they would be free to swap between
-    /// renders.
-    private static func newestFirst(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
-        if lhs.done != rhs.done { return !lhs.done }
-        if lhs.pinned != rhs.pinned { return lhs.pinned }
         if lhs.done {
             let left = lhs.completedAt ?? lhs.createdAt
             let right = rhs.completedAt ?? rhs.createdAt
             if left != right { return left > right }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id.uuidString > rhs.id.uuidString
         }
-        if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
-        return lhs.id.uuidString > rhs.id.uuidString
+
+        switch (lhs.sortKey, rhs.sortKey) {
+        case let (left?, right?):
+            if left != right { return left < right }
+            return lhs.id.uuidString < rhs.id.uuidString
+        case (nil, _?):
+            // A keyed task is one this build has placed. Keeping every keyed
+            // row before every unkeyed one makes the comparison total even for
+            // a hand-edited file with one new row in it; `load()` normally
+            // removes the mixed state altogether.
+            return false
+        case (_?, nil):
+            return true
+        case (nil, nil):
+            break
+        }
+
+        if lhs.createdAt != rhs.createdAt {
+            return newestFallback ? lhs.createdAt > rhs.createdAt : lhs.createdAt < rhs.createdAt
+        }
+        return newestFallback
+            ? lhs.id.uuidString > rhs.id.uuidString
+            : lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    private static func topLevelOrder(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
+        displayOrder(lhs, rhs, newestFallback: true)
+    }
+
+    private static func childOrder(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
+        displayOrder(lhs, rhs, newestFallback: false)
     }
 
     /// Top-level tasks still to do.
@@ -151,38 +197,19 @@ final class TodoStore: ObservableObject {
         var childrenOf: [UUID: [TodoItem]] = [:]
         var topLevel: [TodoItem] = []
 
-        // How far each item sits below the top, so that anything past the depth
-        // limit can be lifted rather than hidden.
-        func depthOf(_ item: TodoItem) -> Int? {
-            var depth = 0
-            var current = item
-            var budget = items.count + 1
-            while let parentID = current.parentID {
-                budget -= 1
-                guard budget > 0, let parent = items.first(where: { $0.id == parentID }) else {
-                    return nil // dangling, or a cycle in a hand-edited file
-                }
-                depth += 1
-                current = parent
-            }
-            return depth
-        }
-
         for item in items {
             // Promoted to the top when its parent is missing, or when it sits
             // below the depth limit left over from a list written when there
             // were three levels. Losing a task to a dangling pointer — or to a
             // limit that has since moved — is worse than showing it at the
-            // wrong level.
-            guard let parentID = item.parentID,
-                  let depth = depthOf(item),
-                  depth <= Self.maxDepth,
-                  items.contains(where: { $0.id == parentID })
-            else {
+            // wrong level. `effectiveParent` is the one place that decides
+            // this, so `rows`, reordering and sort-key migration cannot
+            // disagree about which group a task belongs to.
+            if let parentID = Self.effectiveParent(of: item, in: items) {
+                childrenOf[parentID, default: []].append(item)
+            } else {
                 topLevel.append(item)
-                continue
             }
-            childrenOf[parentID, default: []].append(item)
         }
 
         func build(_ item: TodoItem, depth: Int) -> Branch {
@@ -190,13 +217,13 @@ final class TodoStore: ObservableObject {
             // be treated as collapsible.
             let kids: [Branch] = depth < Self.maxDepth
                 ? (childrenOf[item.id] ?? [])
-                    .sorted(by: Self.oldestFirst)
+                    .sorted(by: Self.childOrder)
                     .map { build($0, depth: depth + 1) }
                 : []
             return Branch(item: item, children: kids, depth: depth)
         }
 
-        return topLevel.sorted(by: Self.newestFirst).map { build($0, depth: 0) }
+        return topLevel.sorted(by: Self.topLevelOrder).map { build($0, depth: 0) }
     }
 
     /// One row of the list as it is drawn: a task, or the blank row that asks
@@ -285,14 +312,17 @@ final class TodoStore: ObservableObject {
 
     /// Adds a sub-task under `parentID`, refusing past the depth limit.
     @discardableResult
-    func addSubtask(_ title: String, under parentID: UUID) -> Bool {
+    func addSubtask(_ title: String, under parentID: UUID, reminder: Reminder? = nil) -> Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         guard let parent = items.first(where: { $0.id == parentID }) else { return false }
         guard Self.depth(of: parent, in: items) < Self.maxDepth else { return false }
 
+        let key = nextSortKey(forParent: parentID)
         perform {
-            items.append(TodoItem(title: trimmed, parentID: parentID))
+            var item = TodoItem(title: trimmed, parentID: parentID, sortKey: key)
+            item.reminder = reminder
+            items.append(item)
             // Adding under a closed task would look like nothing happened, so
             // open it. Both in one history entry, or undo would leave the
             // sub-task behind with its parent shut.
@@ -409,6 +439,21 @@ final class TodoStore: ObservableObject {
         return depth
     }
 
+    /// The parent a task is actually drawn under, or `nil` when it is drawn at
+    /// the top.
+    ///
+    /// A task whose parent has gone missing, or which sits below the depth
+    /// limit from a file written when there were three levels, is promoted to
+    /// the top rather than hidden. `branches`, `rows` and the sort-key migration
+    /// all have to agree about that, so they all ask here.
+    private static func effectiveParent(of item: TodoItem, in items: [TodoItem]) -> UUID? {
+        guard let parentID = item.parentID,
+              depth(of: item, in: items) <= maxDepth,
+              items.contains(where: { $0.id == parentID })
+        else { return nil }
+        return parentID
+    }
+
     /// Whether Tab has anything to open or close on this task.
     ///
     /// False for a sub-task, which is at the depth limit and so has no branch
@@ -522,12 +567,72 @@ final class TodoStore: ObservableObject {
     /// in it, and it draws an arrow claiming there is something underneath.
     /// Adding is one `perform`, so one ⌘Z removes it.
     @discardableResult
-    func add(_ title: String) -> UUID? {
+    func add(_ title: String, reminder: Reminder? = nil) -> UUID? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let item = TodoItem(title: trimmed)
+        var item = TodoItem(title: trimmed, sortKey: nextSortKey(forParent: nil))
+        item.reminder = reminder
         perform { items.append(item) }
         return item.id
+    }
+
+    /// Adds several tasks as one undo step, reading in the order given. Under
+    /// `parentID` they are appended as sub-tasks. Returns how many were added.
+    @discardableResult
+    func addMany(_ titles: [String], under parentID: UUID?, readingTimes: Bool = false) -> Int {
+        let trimmed = titles
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !trimmed.isEmpty else { return 0 }
+        if let parentID {
+            guard let parent = items.first(where: { $0.id == parentID }),
+                  Self.depth(of: parent, in: items) < Self.maxDepth
+            else { return 0 }
+        }
+
+        // A single new task goes above the top level, or below its siblings. A
+        // batch takes that slot as a block, so it does not arrive reversed.
+        var first = nextSortKey(forParent: parentID)
+        if parentID == nil { first -= Double(trimmed.count - 1) }
+
+        perform {
+            for (offset, title) in trimmed.enumerated() {
+                let read = readingTimes ? WhenParser.split(title) : nil
+                var item = TodoItem(
+                    title: read?.title ?? title,
+                    parentID: parentID,
+                    sortKey: first + Double(offset)
+                )
+                item.reminder = read?.reminder
+                items.append(item)
+            }
+            if let index = items.firstIndex(where: { $0.id == parentID }) {
+                items[index].expanded = true
+            }
+        }
+        return trimmed.count
+    }
+
+    /// Sets or removes a task's time. One undo step.
+    func setReminder(_ reminder: Reminder?, id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].reminder != reminder else { return }
+        perform { items[index].reminder = reminder }
+    }
+
+    /// What the time field holds: empty removes the time. Returns `false`, and
+    /// changes nothing, when the words are not a time.
+    @discardableResult
+    func setReminder(
+        from text: String, id: UUID, now: Date = Date(), calendar: Calendar = .current
+    ) -> Bool {
+        if text.trimmingCharacters(in: .whitespaces).isEmpty {
+            setReminder(nil, id: id)
+            return true
+        }
+        guard let reminder = WhenParser.when(text, now: now, calendar: calendar) else { return false }
+        setReminder(reminder, id: id)
+        return true
     }
 
     func toggle(id: UUID) {
@@ -553,23 +658,23 @@ final class TodoStore: ObservableObject {
         }
     }
 
-    func togglePinned(id: UUID) {
-        togglePinned(ids: [id])
+    func toggleStarred(id: UUID) {
+        toggleStarred(ids: [id])
     }
 
-    /// Pins or unpins every given task, the same way `toggle(ids:)` ticks them:
+    /// Stars or unstars every given task, the same way `toggle(ids:)` ticks them:
     /// decided by the first one, so a mixed selection moves together.
     ///
     /// Refuses on ids that are not on the list at all, so nothing is recorded
     /// for a change that cannot happen. One `perform`, so a whole batch undoes
     /// in one ⌘Z.
-    func togglePinned(ids: [UUID]) {
-        let wanted = ids.compactMap { id in items.first(where: { $0.id == id })?.pinned }
+    func toggleStarred(ids: [UUID]) {
+        let wanted = ids.compactMap { id in items.first(where: { $0.id == id })?.starred }
         guard !wanted.isEmpty else { return }
         let target = !wanted[0]
         perform {
             for index in items.indices where ids.contains(items[index].id) {
-                items[index].pinned = target
+                items[index].starred = target
             }
         }
     }
@@ -648,12 +753,167 @@ final class TodoStore: ObservableObject {
     /// work still to do off the bottom of the panel. The only route was picking
     /// each finished task out one at a time and deleting it.
     ///
-    /// A finished task takes its sub-tasks with it, as any delete does; an open
-    /// task keeps them, so clearing the day's work never throws away a sub-task
-    /// still outstanding under something you have not finished.
+    /// Clearing never throws away a sub-task that is still outstanding, whether
+    /// or not the task above it has been ticked. See `clearableIDs`.
     func clearCompleted() {
-        let finished = items.filter(\.done).map(\.id)
-        delete(ids: finished)
+        delete(ids: clearableIDs)
+    }
+
+    /// How many rows `clearCompleted` would remove.
+    var clearableCount: Int { clearableIDs.count }
+
+    /// Finished tasks with nothing outstanding beneath them.
+    ///
+    /// A delete takes the whole branch, so a finished task that still has an
+    /// open sub-task is left where it is. Its finished sub-tasks still go.
+    private var clearableIDs: [UUID] {
+        let open = Set(items.filter { !$0.done }.map(\.id))
+        return items
+            .filter { $0.done && subTree(of: $0.id).isDisjoint(with: open) }
+            .map(\.id)
+    }
+
+    // MARK: - Reordering
+
+    /// The siblings that share a task's done/starred section and can therefore
+    /// be reordered against one another, in display order.
+    ///
+    /// Reordering is deliberately local: an open task cannot be dragged into
+    /// the finished group, an unstarred one cannot cross the star line, and a
+    /// sub-task cannot leave its parent. Those are state changes — tick, star,
+    /// reparent — not a place in a list.
+    ///
+    /// Done tasks have no reorderable siblings at all. Their order is when they
+    /// were finished, which is a fact rather than a preference, and letting a
+    /// drag move one would make unticking it land somewhere arbitrary.
+    func reorderableSiblings(of id: UUID) -> [UUID] {
+        guard let item = items.first(where: { $0.id == id }), !item.done else { return [] }
+        let parent = Self.effectiveParent(of: item, in: items)
+        let comparator: (TodoItem, TodoItem) -> Bool =
+            parent == nil ? Self.topLevelOrder : Self.childOrder
+        return items
+            .filter {
+                Self.effectiveParent(of: $0, in: items) == parent
+                    && $0.done == item.done
+                    && $0.starred == item.starred
+            }
+            .sorted(by: comparator)
+            .map(\.id)
+    }
+
+    /// Whether a task has anywhere to move at all.
+    ///
+    /// A single task in its section has no up or down, so the key and the drag
+    /// both decline rather than recording an undo step for a change that is not
+    /// there.
+    func canMove(id: UUID) -> Bool {
+        reorderableSiblings(of: id).count > 1
+    }
+
+    /// Moves a task to a new place in its reorderable section.
+    ///
+    /// One `perform`, so a drag or a keyboard nudge is one ⌘Z. `sortKey` is
+    /// fractional on purpose: the moved task gets a value between its new
+    /// neighbours and nothing else is rewritten. If the neighbours' keys are too
+    /// close to divide, the whole sibling group is renumbered first.
+    ///
+    /// `index` is the final position in the section, clamped. A drag past the
+    /// end of a section therefore lands at the end rather than being refused.
+    @discardableResult
+    func move(id: UUID, toSectionIndex index: Int) -> Bool {
+        let section = reorderableSiblings(of: id)
+        guard section.count > 1,
+              let from = section.firstIndex(of: id),
+              let item = items.first(where: { $0.id == id })
+        else { return false }
+
+        let target = min(max(0, index), section.count - 1)
+        guard target != from else { return false }
+
+        let reordered = Reorder.section(section, moving: id, to: target)
+        let previousID = target > 0 ? reordered[target - 1] : nil
+        let nextID = target < reordered.count - 1 ? reordered[target + 1] : nil
+
+        func key(_ id: UUID?) -> Double? {
+            guard let id else { return nil }
+            return items.first(where: { $0.id == id })?.sortKey
+        }
+
+        func keyBetweenNeighbours() -> Double? {
+            if let previous = key(previousID), let next = key(nextID) {
+                guard next - previous > 0.000000001 else { return nil }
+                return (previous + next) / 2
+            }
+            if let previous = key(previousID) { return previous + 1 }
+            if let next = key(nextID) { return next - 1 }
+            return nil
+        }
+
+        var newKey = keyBetweenNeighbours()
+
+        if newKey == nil || newKey == key(id) {
+            // Either a key is missing (a mixed hand-written file) or the
+            // fractional gap has closed. Renumbering makes every key an exact
+            // integer again, after which the same arithmetic always works.
+            renumberSortKeys(in: Self.effectiveParent(of: item, in: items))
+            newKey = keyBetweenNeighbours()
+        }
+
+        guard let newKey,
+              let index = items.firstIndex(where: { $0.id == id }),
+              items[index].sortKey != newKey
+        else { return false }
+
+        perform { items[index].sortKey = newKey }
+        return true
+    }
+
+    /// Where a brand-new task belongs among its siblings.
+    ///
+    /// Top level is newest-first, so a new task goes above everything: the
+    /// smallest key minus one. Sub-tasks are written in order, so a new one goes
+    /// at the bottom. Both keep working after manual reordering because they
+    /// only look at the extreme of the current keys.
+    private func nextSortKey(forParent parentID: UUID?) -> Double {
+        let keys = items.compactMap { item -> Double? in
+            guard Self.effectiveParent(of: item, in: items) == parentID else { return nil }
+            return item.sortKey
+        }
+        guard let extreme = parentID == nil ? keys.min() : keys.max() else { return 0 }
+        return parentID == nil ? extreme - 1 : extreme + 1
+    }
+
+    /// Rewrites a sibling group's keys as consecutive integers, keeping the
+    /// order they are already in.
+    ///
+    /// The key is a total order across every done/starred section, not just the
+    /// one being moved, so renumbering does not change which task an unstar or an
+    /// untick comes back next to.
+    private func renumberSortKeys(in parentID: UUID?) {
+        let indices = items.indices.filter {
+            Self.effectiveParent(of: items[$0], in: items) == parentID
+        }
+        let ordered = indices.sorted { left, right in
+            let lhs = items[left]
+            let rhs = items[right]
+            switch (lhs.sortKey, rhs.sortKey) {
+            case let (left?, right?):
+                if left != right { return left < right }
+                return lhs.id.uuidString < rhs.id.uuidString
+            case (nil, _?):
+                return false
+            case (_?, nil):
+                return true
+            case (nil, nil):
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        }
+
+        var updated = items
+        for (rank, index) in ordered.enumerated() {
+            updated[index].sortKey = Double(rank)
+        }
+        items = updated
     }
 
     // MARK: - Disk
@@ -669,6 +929,10 @@ final class TodoStore: ObservableObject {
         canUndo = false
         canRedo = false
 
+        savingBlocked = false
+        saveProblem = nil
+        loadProblem = nil
+
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             items = []
             return
@@ -678,7 +942,7 @@ final class TodoStore: ObservableObject {
             let data = try Data(contentsOf: fileURL)
             let decoded = try JSONDecoder.todo.decode([TodoItem].self, from: data)
             let (kept, droppedDuplicates) = Self.deduplicated(decoded)
-            items = Self.withoutStaleExpansion(kept)
+            items = Self.withSortKeys(Self.withoutStaleExpansion(kept))
             // Only written back when reading actually changed the *list*.
             //
             // The tempting version is "re-encode and write if the bytes differ",
@@ -731,6 +995,89 @@ final class TodoStore: ObservableObject {
         }
     }
 
+    /// The order a file written before `sortKey` existed was drawn in.
+    ///
+    /// Top level newest-first, sub-tasks oldest-first. Used only to number such
+    /// a file on the way in, never as the live order once keys exist.
+    private static func creationOrder(
+        _ lhs: TodoItem,
+        _ rhs: TodoItem,
+        newestFirst: Bool
+    ) -> Bool {
+        if lhs.createdAt != rhs.createdAt {
+            return newestFirst ? lhs.createdAt > rhs.createdAt : lhs.createdAt < rhs.createdAt
+        }
+        return newestFirst
+            ? lhs.id.uuidString > rhs.id.uuidString
+            : lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    /// Fills in a sort key for every task that does not have one.
+    ///
+    /// Files written before reordering existed have none. They are numbered in
+    /// the order the old build drew them, so opening an existing list changes
+    /// nothing on screen.
+    ///
+    /// In memory only. `load()` promises not to rewrite a hand-edited file just
+    /// because it read it, and adding a field is not a change the user made. The
+    /// next real change writes the keys out with everything else.
+    private static func withSortKeys(_ loaded: [TodoItem]) -> [TodoItem] {
+        // Effective parent, not `parentID`: a dangling child or one below the
+        // depth limit is drawn at the top, and its key has to be in that group.
+        var children: [UUID: [Int]] = [:]
+        var topLevel: [Int] = []
+        for (index, item) in loaded.enumerated() {
+            if let parent = effectiveParent(of: item, in: loaded) {
+                children[parent, default: []].append(index)
+            } else {
+                topLevel.append(index)
+            }
+        }
+
+        var out = loaded
+
+        func fill(_ indices: [Int], newestFirst: Bool) {
+            let missing = indices.filter { out[$0].sortKey == nil }
+            guard !missing.isEmpty else { return }
+
+            if missing.count == indices.count {
+                let ordered = indices.sorted {
+                    creationOrder(out[$0], out[$1], newestFirst: newestFirst)
+                }
+                for (rank, index) in ordered.enumerated() {
+                    out[index].sortKey = Double(rank)
+                }
+                return
+            }
+
+            // A mixed group is a hand-edited modern file: keep the keys the
+            // user already has and put the unkeyed rows at the edge a brand-new
+            // task would arrive at, so the existing manual order survives.
+            let existing = indices.compactMap { out[$0].sortKey }
+            if newestFirst {
+                var next = (existing.min() ?? 0) - 1
+                for index in missing.sorted(by: {
+                    creationOrder(out[$0], out[$1], newestFirst: true)
+                }) {
+                    out[index].sortKey = next
+                    next -= 1
+                }
+            } else {
+                var next = (existing.max() ?? 0) + 1
+                for index in missing.sorted(by: {
+                    creationOrder(out[$0], out[$1], newestFirst: false)
+                }) {
+                    out[index].sortKey = next
+                    next += 1
+                }
+            }
+        }
+
+        fill(topLevel, newestFirst: true)
+        for indices in children.values { fill(indices, newestFirst: false) }
+        return out
+    }
+
     private static func deduplicated(_ loaded: [TodoItem]) -> ([TodoItem], Int) {
         var seen: Set<UUID> = []
         var out: [TodoItem] = []
@@ -746,12 +1093,53 @@ final class TodoStore: ObservableObject {
     }
 
     private func persist() {
+        guard !savingBlocked else {
+            saveProblem = "your list is not being saved: \(fileURL.lastPathComponent) "
+                + "could not be read. Move it, then restart todo."
+            return
+        }
         ensureDirectory()
+        backUpOncePerDay()
         do {
             let data = try JSONEncoder.todo.encode(items)
             try data.write(to: fileURL, options: .atomic)
+            saveProblem = nil
         } catch {
             Diag.log("failed to write \(fileURL.path): \(error)")
+            saveProblem = "could not save your list. \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Backups
+
+    /// Copies the list aside before the first write of each day, so what is
+    /// kept is the list as it stood before anything changed that day.
+    ///
+    /// A failure here is logged and nothing more: it must not stop the save.
+    private func backUpOncePerDay() {
+        let files = FileManager.default
+        guard files.fileExists(atPath: fileURL.path) else { return }
+
+        let directory = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("backups", isDirectory: true)
+        let prefix = fileURL.deletingPathExtension().lastPathComponent + "-"
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = directory.appendingPathComponent("\(prefix)\(formatter.string(from: now())).json")
+        guard !files.fileExists(atPath: today.path) else { return }
+
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            try files.copyItem(at: fileURL, to: today)
+            let kept = try files.contentsOfDirectory(atPath: directory.path)
+                .filter { $0.hasPrefix(prefix) && $0.hasSuffix(".json") }
+                .sorted()
+            for name in kept.dropLast(Self.backupLimit) {
+                try files.removeItem(at: directory.appendingPathComponent(name))
+            }
+        } catch {
+            Diag.log("backup failed: \(error)")
         }
     }
 
@@ -772,10 +1160,20 @@ final class TodoStore: ObservableObject {
     }
 
     private func quarantineCorruptFile(reason: String) {
-        let stamp = Int(Date().timeIntervalSince1970)
-        let backup = TodoStore.directoryURL().appendingPathComponent("todos-corrupt-\(stamp).json")
-        Diag.log("todos.json unreadable (\(reason)); moved to \(backup.lastPathComponent)")
-        try? FileManager.default.moveItem(at: fileURL, to: backup)
+        let stamp = Int(now().timeIntervalSince1970)
+        let stem = fileURL.deletingPathExtension().lastPathComponent
+        let backup = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(stem)-corrupt-\(stamp).json")
+        do {
+            try FileManager.default.moveItem(at: fileURL, to: backup)
+            Diag.log("todos.json unreadable (\(reason)); moved to \(backup.lastPathComponent)")
+            loadProblem = "your list could not be read. It was kept as \(backup.lastPathComponent)."
+        } catch {
+            Diag.log("todos.json unreadable (\(reason)) and could not be moved: \(error)")
+            savingBlocked = true
+            saveProblem = "your list is not being saved: \(fileURL.lastPathComponent) "
+                + "could not be read. Move it, then restart todo."
+        }
     }
 }
 

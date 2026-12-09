@@ -9,7 +9,9 @@ import SwiftUI
 /// dropped and explicit show/hide added.
 @MainActor
 final class PanelController: NSObject {
-    static let panelSize = NSSize(width: 460, height: 540)
+    static var panelSize: NSSize {
+        NSSize(width: 460, height: Theme.tall ? 720 : 540)
+    }
 
     private let store: TodoStore
     private let model = PanelModel()
@@ -38,6 +40,11 @@ final class PanelController: NSObject {
     init(store: TodoStore) {
         self.store = store
         super.init()
+        model.onHeightChange = { [weak self] in
+            guard let self, let window = self.window else { return }
+            window.setContentSize(Self.panelSize)
+            self.center(window)
+        }
         installHistoryMonitor()
         installOutsideClickMonitor()
         installDeactivationMonitor()
@@ -75,11 +82,29 @@ final class PanelController: NSObject {
             let isRedo = key == "y" || modifiers.contains(.shift)
 
             switch key {
+            case "v":
+                return self.paste() ? nil : event
+
+            // With no menu bar nothing else routes these to the text field.
+            case "c" where self.fieldEditor != nil:
+                self.fieldEditor?.copy(nil)
+                return nil
+
+            case "x" where self.fieldEditor != nil:
+                self.fieldEditor?.cut(nil)
+                return nil
+
             case "a" where self.fieldEditor != nil:
                 self.fieldEditor?.selectAll(nil)
                 return nil
 
             case "z", "y":
+                // A drag in flight is preview-only; undo is about the list, so
+                // the gesture that is not yet a change has to be dropped before
+                // the history moves under it.
+                self.model.cancelReorder()
+                self.model.clearNotice()
+
                 // A focused field with text in it means ⌘Z belongs to the text:
                 // there are characters worth recovering, and losing them is
                 // worse than making someone press undo twice.
@@ -113,6 +138,32 @@ final class PanelController: NSObject {
             // has the keyboard.
             return event
         }
+    }
+
+    /// ⌘V. Several lines become several tasks; anything else is an ordinary
+    /// paste into the field that has the caret. Returns whether it was used.
+    private func paste() -> Bool {
+        guard !model.showingSettings, !model.showingHelp,
+              let text = NSPasteboard.general.string(forType: .string)
+        else { return false }
+
+        let titles = PastedLines.titles(in: text)
+        let editor = fieldEditor
+
+        // A title being corrected is one task however many lines arrive.
+        if let editor, model.isEditingTitle || titles.count < 2 {
+            let lines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+            editor.insertText(lines.joined(separator: " "), replacementRange: editor.selectedRange())
+            return true
+        }
+
+        // With the keyboard in the list, even one line is a new task.
+        model.cancelReorder()
+        // No notice: the new rows are the notice.
+        store.addMany(
+            titles, under: editor == nil ? nil : model.focusedDraftParent, readingTimes: true
+        )
+        return true
     }
 
     /// The literal half of "click anywhere else".
@@ -250,6 +301,32 @@ final class PanelController: NSObject {
         return window.isVisible && window.isOnActiveSpace
     }
 
+    /// Opens the panel on one task, as a clicked notification does.
+    func show(highlighting id: UUID) {
+        show()
+        guard store.items.contains(where: { $0.id == id }) else { return }
+        if let parent = store.parentID(of: id) { store.openWithoutHistory(id: parent) }
+        model.select(id)
+        model.enterList()
+        model.noteKeyboardMove(to: id)
+    }
+
+    /// A reminder fired while the panel is up: shake its time, three times over.
+    func nudge(_ id: UUID) {
+        guard isVisible, let item = store.items.first(where: { $0.id == id }) else { return }
+        Task { [weak self] in
+            for _ in 0..<3 {
+                withAnimation(.linear(duration: 0.6)) { self?.model.ring(id, title: item.title) }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    /// Lets the scheduler put its warning in the panel.
+    func showReminderWarning(_ text: String?) {
+        model.reminderWarning = text
+    }
+
     func toggle() {
         isVisible ? hide() : show()
     }
@@ -271,23 +348,26 @@ final class PanelController: NSObject {
         // screen or selection was live when the panel was last hidden.
         model.resetToInput()
 
+        if let old = self.window {
+            Diag.log("show (visible=\(old.isVisible) onActiveSpace=\(old.isOnActiveSpace))")
+        } else {
+            Diag.log("show (first)")
+        }
+
+        // A panel that is not in front of the user is thrown away and built
+        // again, never ordered back in. In a process that has been up for days a
+        // window can lose its place in every Space: AppKit goes on reporting it
+        // visible, the window server draws it nowhere, and neither `orderOut`
+        // nor `orderFrontRegardless` brings it back — only quitting did. A new
+        // window joins the Spaces afresh. Nothing is lost with the old one,
+        // because everything worth keeping lives in the store and the model.
+        if !isVisible {
+            self.window?.close()
+            self.window = nil
+        }
+
         let window = self.window ?? makeWindow()
         self.window = window
-
-        // Two Spaces, two answers. The hotkey is pressed from whichever one the
-        // user is looking at, and `isVisible` has already said this Space does
-        // not have the panel in it.
-        Diag.log("show (visible=\(window.isVisible) onActiveSpace=\(window.isOnActiveSpace))")
-
-        // A window already ordered in on *another* Space does not migrate when
-        // you order it in again from here: it stays where it was, which reads as
-        // ⌥Space doing nothing — the panel is on the desktop, you are in a
-        // fullscreen app, and there is nothing in front of you. Taking it out
-        // first is what makes the Space switch below a move rather than a
-        // second order-in to an existing one.
-        if window.isVisible && !window.isOnActiveSpace {
-            window.orderOut(nil)
-        }
 
         center(window)
 
@@ -336,7 +416,7 @@ final class PanelController: NSObject {
     }
 
     private func focusForCurrentScreen() {
-        if model.showingSettings {
+        if model.showingSettings || model.showingHelp {
             model.enterList()
             return
         }
@@ -367,6 +447,12 @@ final class PanelController: NSObject {
         defer { isHiding = false }
         Diag.log("hide (\(reason))")
 
+        // A drag that is still in flight is preview-only and writes nothing to
+        // the store, so all that is needed is to throw the preview away. Left
+        // behind, it would come back floating over the list the next time the
+        // panel opened.
+        model.cancelReorder()
+
         // A recorder that is still armed must be disarmed here. The capture
         // view asks for the keyboard a runloop turn after it is armed, so if
         // the panel is hidden in that window it was never first responder and
@@ -374,6 +460,12 @@ final class PanelController: NSObject {
         // `HotKeyCenter` in recording mode, where it goes on ignoring the
         // panel's own hotkey. ⌥Space would then do nothing at all, silently.
         HotKeyCenter.shared.endRecording()
+
+        // The same for a time: saved if it reads as one, dropped if not.
+        if let id = model.timing {
+            store.setReminder(from: model.timeDraft, id: id)
+            model.endTiming()
+        }
 
         // An open edit would otherwise be abandoned mid-word with the caret no
         // longer anywhere, and the next one would start from a half-typed title.

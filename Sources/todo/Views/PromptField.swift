@@ -71,13 +71,21 @@ struct PromptField: NSViewRepresentable {
     /// `inputTarget` naming the field the keyboard was last *sent* to, and every
     /// question asked of "the focused field" was answered about the wrong one.
     var onEditingBegan: (() -> Void)?
+    /// → with the caret already after the last character, and ← with it
+    /// already before the first. A held key does not count.
+    var onRightAtEnd: (() -> Void)?
+    var onLeftAtStart: (() -> Void)?
+    /// ⌥Return.
+    var onSubmitPlain: (() -> Void)?
+    /// Words to underline, as the time reader sees them.
+    var highlight: NSRange?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
     /// The prompt's own text style, and the default for every field.
-    static let promptFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .medium)
+    static var promptFont: NSFont { .monospacedSystemFont(ofSize: 14 * Theme.scale, weight: .medium) }
 
     /// The prompt's placeholder style, which is *not* its text style.
     ///
@@ -85,7 +93,9 @@ struct PromptField: NSViewRepresentable {
     /// stand-in for text nobody has written, so it is drawn lighter. Folding it
     /// into `promptFont` made `add a task` and `add a sub task` half a step
     /// bolder the moment the editor gained a font of its own.
-    private static let promptPlaceholderFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+    private static var promptPlaceholderFont: NSFont {
+        .monospacedSystemFont(ofSize: 14 * Theme.scale, weight: .regular)
+    }
 
     private var resolvedFont: NSFont { font ?? Self.promptFont }
     private var resolvedPlaceholderFont: NSFont { font ?? Self.promptPlaceholderFont }
@@ -161,6 +171,8 @@ struct PromptField: NSViewRepresentable {
             field.stringValue = text
         }
 
+        underline(field)
+
         // The token, not the text: a field only ever takes the caret on a fresh
         // request, never because its contents happened to change.
         //
@@ -205,6 +217,27 @@ struct PromptField: NSViewRepresentable {
                 window.makeFirstResponder(field)
                 Self.placeCaret(requested, in: field)
             }
+        }
+    }
+
+    /// Temporary attributes only: they colour the words without touching what
+    /// was typed or the field's undo history. Applied a turn later, once the
+    /// field editor has the new text.
+    private func underline(_ field: NSTextField) {
+        let range = highlight
+        DispatchQueue.main.async {
+            guard let editor = field.currentEditor() as? NSTextView,
+                  let layout = editor.layoutManager else { return }
+            let length = (editor.string as NSString).length
+            let all = NSRange(location: 0, length: length)
+            layout.removeTemporaryAttribute(.underlineStyle, forCharacterRange: all)
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
+            guard let range, NSMaxRange(range) <= length else { return }
+            layout.addTemporaryAttributes(
+                [.underlineStyle: NSUnderlineStyle.single.rawValue,
+                 .foregroundColor: Theme.nsAccent],
+                forCharacterRange: range
+            )
         }
     }
 
@@ -280,7 +313,23 @@ struct PromptField: NSViewRepresentable {
             textView: NSTextView,
             doCommandBy selector: Selector
         ) -> Bool {
+            let caret = textView.selectedRange()
+            let held = NSApp.currentEvent.map { $0.type == .keyDown && $0.isARepeat } ?? false
+
             switch selector {
+            case #selector(NSResponder.moveRight(_:)):
+                guard let next = parent.onRightAtEnd, !held, caret.length == 0,
+                      caret.location == (textView.string as NSString).length else { return false }
+                next()
+                return true
+            case #selector(NSResponder.moveLeft(_:)):
+                guard let back = parent.onLeftAtStart, !held,
+                      caret.length == 0, caret.location == 0 else { return false }
+                back()
+                return true
+            case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+                (parent.onSubmitPlain ?? parent.onSubmit)()
+                return true
             case #selector(NSResponder.insertNewline(_:)):
                 // AppKit routes Return *and* Shift+Return through the same
                 // `insertNewline:` — there is no separate selector to switch on,
@@ -344,6 +393,9 @@ enum PromptFields {
 
     /// An existing task's title, being corrected.
     static func edit(_ task: UUID) -> String { "edit-\(task)" }
+
+    /// The time field under a task.
+    static func time(_ task: UUID) -> String { "time-\(task)" }
 
     private static var fields: [String: WeakField] = [:]
 

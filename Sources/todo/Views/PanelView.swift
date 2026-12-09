@@ -16,6 +16,37 @@ struct PanelView: View {
     @State private var loginError: String?
     @State private var shortcutError: String?
 
+    /// The reorder gesture in flight, if any. See `TaskReorder.swift`.
+    ///
+    /// Preview state only: the store is not touched until the drop, so a
+    /// cancelled drag costs no undo step and a panel closed mid-drag leaves the
+    /// list exactly as it was.
+    @State private var dragSession: DragSession?
+
+    /// The row the pointer is over, so its empty star can appear.
+    ///
+    /// One id rather than a set: only one row is hovered at a time, and a
+    /// stale `true` on rows the pointer has left is exactly the flicker this is
+    /// meant to avoid.
+    @State private var hoveredTask: UUID?
+
+    /// Set when a drag starts, so the tap that follows the mouse-up does not
+    /// also select or start editing the row that was just moved.
+    @State private var justDragged = false
+
+    /// Row frames for the drop target. A reference type so measuring a row does
+    /// not redraw the panel.
+    @State private var frameStore = RowFrameStore()
+
+    /// The list's scroll view, for edge autoscroll while dragging.
+    @State private var scrollBox = ScrollBox()
+
+    /// Only subscribed to while `DragSession` is non-nil: the overlay that
+    /// carries it is in the hierarchy only during a drag.
+    private static let dragScrollTicker = Timer
+        .publish(every: 1.0 / 60, on: .main, in: .common)
+        .autoconnect()
+
     /// One line in the list: either a task, or the blank row under an expanded
     /// task where the next sub-task gets typed.
     ///
@@ -57,14 +88,26 @@ struct PanelView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
-                if model.showingSettings {
-                    settingsHeader
-                    Divider().overlay(Theme.border)
-                    settingsBody
-                } else {
-                    inputBar
-                    Divider().overlay(Theme.border)
-                    list
+                Group {
+                    if model.showingHelp {
+                        header("keys")
+                        Divider().overlay(Theme.border)
+                        helpBody
+                    } else if model.showingSettings {
+                        header("settings")
+                        Divider().overlay(Theme.border)
+                        settingsBody
+                    } else {
+                        inputBar
+                        Divider().overlay(Theme.border)
+                        list
+                    }
+                }
+                // Rebuilt on a size change: rows and fields read the size from
+                // `Theme`, which SwiftUI cannot see changing.
+                .id(model.textSize)
+                if let problem = store.problem ?? model.reminderWarning {
+                    problemBanner(problem)
                 }
                 footer
             }
@@ -113,13 +156,28 @@ struct PanelView: View {
         .onChange(of: store.items) { _, _ in
             model.retainSelection(in: rowIDs)
             model.pruneDrafts(under: Set(store.items.map(\.id)))
+            if let id = model.timing, !store.items.contains(where: { $0.id == id }) {
+                model.endTiming()
+            }
             abandonCaretOnClosedBranch()
+        }
+        // `?` on an empty prompt asks for the keys rather than starting a task.
+        .onChange(of: model.draft) { _, draft in
+            guard draft == "?" else { return }
+            model.draft = ""
+            toggleHelp()
+        }
+        .onChange(of: model.reorderCancelToken) { _, _ in
+            cancelDrag()
+            hoveredTask = nil
         }
     }
 
     // MARK: - Input
 
     private var inputBar: some View {
+        let read = WhenParser.split(model.draft)
+        return VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 8) {
             // Always green. A prompt marker that dims when the caret is
             // elsewhere says "you cannot type here", which is not true and is
@@ -135,7 +193,7 @@ struct PanelView: View {
                 focusToken: model.inputFocusToken,
                 placeholder: "add a task",
                 isEnabled: !model.showingSettings,
-                onSubmit: submit,
+                onSubmit: { submit() },
                 onMoveDown: enterList,
                 // ↑ in the add-a-task bar jumps to the *last* row, matching
                 // ↓ in the list jumping back here. ↓ used to be the only way
@@ -153,17 +211,106 @@ struct PanelView: View {
                 // Clicking straight into the prompt is not a focus request, so
                 // without this the model goes on believing the keyboard is
                 // wherever we last sent it.
-                onEditingBegan: { model.adoptInputTarget(.root) }
+                onEditingBegan: { model.adoptInputTarget(.root) },
+                onSubmitPlain: { submit(plain: true) },
+                highlight: read.map { NSRange($0.range, in: model.draft) }
             )
-            .frame(height: 24)
+            .frame(height: 24 * Theme.scale)
         }
-        .frame(height: 24)
+        .frame(height: 24 * Theme.scale)
+        if let read {
+            Text("reminder: \(read.reminder.fullText()) · ⌥↵ keep as text")
+                .font(Theme.monospacedSmall)
+                .foregroundStyle(Theme.dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.leading, Theme.markerWidth + 8)
+        }
+        }
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 12)
     }
 
     // MARK: - List
+
+    /// One entry in the `ForEach`: a real row, or the gap a dragged row leaves.
+    ///
+    /// The gap reuses the dragged row's id. The row itself is not in the list
+    /// while it is floating, so the id is free, and SwiftUI can animate the row
+    /// turning into the space it will occupy rather than treating it as an
+    /// unrelated insert and delete.
+    private enum ListEntry: Identifiable {
+        case row(TodoStore.Row)
+        case gap(UUID)
+
+        var id: UUID {
+            switch self {
+            case .row(let row): return row.id
+            case .gap(let id): return id
+            }
+        }
+    }
+
+    private var listEntries: [ListEntry] {
+        let rows = self.rows
+        guard let drag = dragSession else { return rows.map(ListEntry.row) }
+
+        let scope = Set(drag.scope)
+        func taskID(_ row: TodoStore.Row) -> UUID? {
+            if case .task(let branch) = row { return branch.item.id }
+            return nil
+        }
+
+        guard let draggedRow = rows.firstIndex(where: { taskID($0) == drag.taskID }),
+              let firstScopeRow = rows.firstIndex(where: {
+                  guard let id = taskID($0) else { return false }
+                  return scope.contains(id)
+              }),
+              let lastScopeRow = rows.lastIndex(where: {
+                  guard let id = taskID($0) else { return false }
+                  return scope.contains(id)
+              })
+        else { return rows.map(ListEntry.row) }
+
+        // A top-level row owns the rows below it until the next row at its own
+        // depth; a sub-task owns only itself. The run from the first scope row
+        // to the end of the last scope row's block is exactly the list being
+        // reordered, and everything outside it keeps its place.
+        let end = blockEnd(in: rows, at: lastScopeRow)
+        guard draggedRow >= firstScopeRow, draggedRow < end else {
+            return rows.map(ListEntry.row)
+        }
+
+        let order = Reorder.section(drag.scope, moving: drag.taskID, to: drag.targetIndex)
+        var out: [ListEntry] = rows[..<firstScopeRow].map(ListEntry.row)
+
+        for id in order {
+            if id == drag.taskID {
+                out.append(.gap(id))
+            } else if let start = rows.firstIndex(where: { taskID($0) == id }) {
+                let stop = blockEnd(in: rows, at: start)
+                out.append(contentsOf: rows[start..<stop].map(ListEntry.row))
+            }
+        }
+
+        out.append(contentsOf: rows[end...].map(ListEntry.row))
+        return out
+    }
+
+    /// The index just past the last row belonging to the task at `start`.
+    ///
+    /// Rows below it are its sub-tasks and its blank sub-task row, which have a
+    /// greater depth. A sibling at the same depth (or its parent, at a lower
+    /// one) ends the block.
+    private func blockEnd(in rows: [TodoStore.Row], at start: Int) -> Int {
+        let depth = rows[start].depth
+        var end = start + 1
+        while end < rows.count, rows[end].depth > depth {
+            end += 1
+        }
+        return end
+    }
 
     @ViewBuilder
     private var list: some View {
@@ -174,19 +321,70 @@ struct PanelView: View {
                     .foregroundStyle(Theme.dim)
                 Text("type above, then press return")
                     .font(Theme.monospacedSmall)
-                    .foregroundStyle(Theme.dim.opacity(0.7))
+                    .foregroundStyle(Theme.dim)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(rows) { row in
-                            rowView(row)
-                                .id(row.id)
+                        ForEach(listEntries) { entry in
+                            switch entry {
+                            case .row(let row):
+                                rowView(row)
+                                    .id(row.id)
+                            case .gap(let id):
+                                DropGap(height: dragSession?.rowHeight ?? 0)
+                                    .id(id)
+                            }
                         }
                     }
                     .padding(.vertical, 6)
+                    // Content coordinates, not viewport ones: a row's frame
+                    // then stays put while the list scrolls, which is what the
+                    // drop target and the floating copy are measured against.
+                    .coordinateSpace(name: "listContent")
+                    // Simultaneous, not exclusive: the row's tap and the two
+                    // buttons inside it have to keep working. A drag only starts
+                    // after 5pt of movement, and presses on the mutation
+                    // controls are rejected in `beginDrag`.
+                    .simultaneousGesture(rowDragGesture)
+                    .overlay(alignment: .topLeading) {
+                        if let drag = dragSession {
+                            DragPreviewRow(
+                                item: drag.item,
+                                depth: drag.depth,
+                                hasChildren: store.hasChildren(drag.item.id)
+                            )
+                            .frame(width: PanelController.panelSize.width)
+                            .offset(y: drag.pointer.y - drag.grabOffset)
+                            // The copy is under the pointer, not sliding after
+                            // it. The row reorder animates; this offset must not,
+                            // or the row visibly lags the cursor every time the
+                            // drop target changes.
+                            .transaction { $0.animation = nil }
+                            .zIndex(1000)
+                            .allowsHitTesting(false)
+                            // The timer only exists while the overlay does, so
+                            // the panel is not waking up 60 times a second for
+                            // a drag that is not happening.
+                            .onReceive(Self.dragScrollTicker) { _ in
+                                pollAutoScroll()
+                            }
+                        }
+                    }
+                    .background(
+                        ScrollViewResolver(box: scrollBox)
+                            .frame(width: 0, height: 0)
+                    )
+                    .onPreferenceChange(RowFramesKey.self) { frames in
+                        // Not `@State`: this is read only by a drag, and
+                        // publishing every scroll tick would redraw the panel
+                        // for nothing.
+                        for (id, frame) in frames {
+                            frameStore.frames[id] = frame
+                        }
+                    }
                 }
                 .onChange(of: model.scrollTarget) { _, id in
                     // Only the arrow keys set this. Watching the selection
@@ -259,10 +457,8 @@ struct PanelView: View {
     /// green `v` down the right-hand edge and an `"expanded": true` in the file,
     /// including the great majority that never had a sub-task — so a plain list
     /// of thirty reminders looked like a tree, and the marker claimed there was
-    /// something in here when there was not.
-    ///
-    /// Every route that hides a row goes through here, because the flag and the
-    /// row are the same decision.
+    /// something to be listed but was not. Every route that hides a row goes
+    /// through here, because the flag and the row are the same decision.
     private func hideDraftRow(for parent: UUID) {
         model.hideDraftRow(for: parent)
         store.collapseIfChildless(id: parent)
@@ -274,6 +470,7 @@ struct PanelView: View {
         if let editing = model.editing, editing != id {
             commitEdit()
         }
+        if model.timing != nil, model.timing != id { commitTime() }
         if draftParent(for: id) == nil {
             dismissUnusedBlankRow()
         }
@@ -289,7 +486,12 @@ struct PanelView: View {
     private func rowView(_ row: TodoStore.Row) -> some View {
         switch row {
         case .task(let branch):
-            taskRow(branch, isSelected: model.isSelected(branch.item.id))
+            VStack(spacing: 0) {
+                taskRow(branch, isSelected: model.isSelected(branch.item.id))
+                if model.timing == branch.item.id {
+                    timeRow(branch.item, depth: branch.depth)
+                }
+            }
         case .draft(let parent):
             draftRow(parent, isSelected: model.isSelected(parent.item.id.draftRowID))
         }
@@ -371,15 +573,18 @@ struct PanelView: View {
                     model.requestInputFocus()
                 },
                 onClearSelection: { model.clearSelection() },
-                onEditingBegan: { model.adoptInputTarget(.child(id)) }
+                onEditingBegan: { model.adoptInputTarget(.child(id)) },
+                onSubmitPlain: { commitDraft(under: id, plain: true) },
+                highlight: WhenParser.split(model.draft(for: id))
+                    .map { NSRange($0.range, in: model.draft(for: id)) }
             )
-            .frame(height: 24)
+            .frame(height: 24 * Theme.scale)
         }
         .font(Theme.monospaced)
         .padding(.leading, 16 + CGFloat(parent.depth + 1) * Theme.indentWidth)
         .padding(.trailing, 16)
         .padding(.vertical, 6)
-        .background(isSelected ? Theme.selection : Color.clear)
+        .background(isSelected ? Theme.selection : Color.clear as Color)
         // The same rule down the indent that a saved sub-task draws, so the
         // line does not break for one row's height at the blank one — which is
         // the row you are being invited to type into, and the last place the
@@ -415,6 +620,12 @@ struct PanelView: View {
         // "opened" flag is real state; it is just not a reason to draw
         // something.
         let expandable = store.hasChildren(item.id) && branch.depth < TodoStore.maxDepth
+        let movable = store.reorderableSiblings(of: item.id)
+        let position = movable.firstIndex(of: item.id)
+        // A starred row always shows its filled star. An unstarred row shows a
+        // gray empty star only while the pointer is on it; the slot is always
+        // present so that appearing does not reflow the title.
+        let showStar = item.starred || hoveredTask == item.id
 
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             // The marker is its own button, so clicking the brackets ticks the
@@ -428,6 +639,7 @@ struct PanelView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("mark \(item.title) \(item.done ? "not done" : "done")")
 
             // Wraps rather than truncating. `lineLimit(1)` was cutting long
             // tasks off with an ellipsis, which hides exactly the part you need
@@ -446,18 +658,7 @@ struct PanelView: View {
 
             Spacer(minLength: 0)
 
-            if item.pinned {
-                // The marker says why this row is at the top. Presence is the
-                // state, the way it is for `>` and `v` — the row would otherwise
-                // be claiming its position by nothing at all.
-                Text("*")
-                    .font(Theme.monospaced)
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 12, alignment: .trailing)
-            }
-
-            // The disclosure sits at the far right, the way a tree view puts it,
-            // and only on a task that actually has something underneath.
+            // Only on a task that actually has something underneath.
             if expandable {
                 Button {
                     toggleExpanded(item)
@@ -469,17 +670,45 @@ struct PanelView: View {
                     Text(item.expanded ? "v" : ">")
                         .font(Theme.monospaced)
                         .foregroundStyle(item.expanded ? Theme.accent : Theme.dim)
-                        .frame(width: 12, alignment: .trailing)
+                        .frame(width: 12 * Theme.scale, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(item.expanded ? "close sub tasks" : "open sub tasks")
+            }
+
+            // The star. Filled and green when the task is starred; a gray
+            // outline only while the pointer is on the row. The frame keeps the
+            // column whether or not the marker is drawn, so hovering can never
+            // make a long title rewrap under the pointer.
+            Button {
+                store.toggleStarred(id: item.id)
+            } label: {
+                StarGlyph(starred: item.starred, visible: showStar)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(item.starred ? "unstar" : "star")
+            .accessibilityLabel(item.starred ? "unstar" : "star")
+
+            // The time is the right-most thing on a row that has one; without
+            // it the star is.
+            if let reminder = item.reminder, !item.done {
+                ReminderStamp(reminder: reminder)
+                    .modifier(Shake(rings: CGFloat(model.rings[item.id] ?? 0)))
+                    // Centred on the title's first line rather than hung from
+                    // its baseline, which would make the row taller.
+                    .alignmentGuide(.firstTextBaseline) { $0[.top] + 14 * Theme.scale }
+                    .padding(.vertical, -2)
+                    .contentShape(Rectangle())
+                    .onTapGesture { beginTiming(item) }
             }
         }
         .font(Theme.monospaced)
         .padding(.leading, 16 + CGFloat(branch.depth) * Theme.indentWidth)
         .padding(.trailing, 16)
         .padding(.vertical, 6)
-        .background(isSelected ? Theme.selection : Color.clear)
+        .background(isSelected ? Theme.selection : Color.clear as Color)
         // A rule down the indent, so a run of sub-tasks reads as belonging to
         // the task above them.
         //
@@ -503,6 +732,16 @@ struct PanelView: View {
             }
         }
         .contentShape(Rectangle())
+        // The empty star is a hover affordance, so the row has to know when the
+        // pointer is on it. One id, not a flag per row: there is only ever one
+        // row under the pointer.
+        .onHover { inside in
+            if inside {
+                hoveredTask = item.id
+            } else if hoveredTask == item.id {
+                hoveredTask = nil
+            }
+        }
         // SwiftUI's tap gesture does not report modifiers, so the live global
         // state is read instead — the same thing a native list view does.
         //
@@ -514,6 +753,15 @@ struct PanelView: View {
         // second press. A first click still only selects; ⌘-click and
         // ⇧-click are about what is in the selection and never edit.
         .onTapGesture {
+            // A drag ends with a mouse-up, which SwiftUI would otherwise also
+            // report as a tap. Acting on it would select the row again — or,
+            // if it was already selected, open its title — immediately after
+            // moving it. The flag is cleared a runloop turn after the drop so a
+            // tap that never arrives cannot suppress the next real one.
+            if justDragged {
+                justDragged = false
+                return
+            }
             let modifiers = NSEvent.modifierFlags
             let plain = !modifiers.contains(.command) && !modifiers.contains(.shift)
             if plain, model.isSelected(item.id), model.focusedRow == item.id {
@@ -534,12 +782,45 @@ struct PanelView: View {
                     toggleExpanded(item)
                 }
             }
-            Button(item.pinned ? "unpin" : "pin to top") {
-                store.togglePinned(ids: [item.id])
+            if let position, movable.count > 1 {
+                Button("move up") {
+                    _ = withAnimation(.easeInOut(duration: 0.16)) {
+                        store.move(id: item.id, toSectionIndex: position - 1)
+                    }
+                }
+                .disabled(position == 0)
+                Button("move down") {
+                    _ = withAnimation(.easeInOut(duration: 0.16)) {
+                        store.move(id: item.id, toSectionIndex: position + 1)
+                    }
+                }
+                .disabled(position == movable.count - 1)
+            }
+            Button(item.starred ? "unstar" : "star") {
+                store.toggleStarred(ids: [item.id])
+            }
+            if !item.done {
+                Menu("remind") {
+                    ForEach(Reminder.presets(), id: \.0) { label, reminder in
+                        Button(label) { store.setReminder(reminder, id: item.id) }
+                    }
+                    Button("set time…") { beginTiming(item) }
+                    if item.reminder != nil {
+                        Button("remove reminder") { store.setReminder(nil, id: item.id) }
+                    }
+                }
             }
             Divider()
             Button("delete", role: .destructive) { delete(id: item.id) }
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: RowFramesKey.self,
+                    value: [item.id: proxy.frame(in: .named("listContent"))]
+                )
+            }
+        )
     }
 
 
@@ -562,6 +843,7 @@ struct PanelView: View {
         if let editing = model.editing, editing != id {
             commitEdit()
         }
+        if model.timing != nil, model.timing != id { commitTime() }
         if draftParent(for: id) == nil {
             dismissUnusedBlankRow()
         }
@@ -577,6 +859,302 @@ struct PanelView: View {
         }
     }
 
+    /// The selection half of starting a drag.
+    ///
+    /// A drag on a row that is already the focus of a multi-selection leaves the
+    /// other selected rows alone: the move is still only the row under the
+    /// pointer, and throwing the rest of the selection away would make the drag
+    /// do two things at once. A drag anywhere else picks that row up, the same
+    /// way a plain click does.
+    private func prepareForDrag(_ id: UUID) {
+        if let editing = model.editing, editing != id {
+            commitEdit()
+        }
+        if model.timing != nil, model.timing != id { commitTime() }
+        if draftParent(for: id) == nil {
+            dismissUnusedBlankRow()
+        }
+        if !model.isSelected(id) || model.focusedRow != id {
+            model.select(id)
+        }
+        if model.focusedText.isEmpty {
+            model.enterList()
+        }
+    }
+
+    // MARK: - Reordering with the pointer
+
+    /// The drag gesture for the whole list, not for a single row.
+    ///
+    /// It lives on the stable container on purpose. A drag has to survive the
+    /// row it started on leaving the `ForEach` — that is exactly what happens
+    /// the moment the row lifts — and a gesture owned by that row would be
+    /// cancelled with it. The row under the pointer is found from the measured
+    /// frames when the press begins.
+    ///
+    /// `minimumDistance` is what keeps this from eating clicks: a press that
+    /// moves less than 5pt never starts a session, so the existing tap still
+    /// selects the row and a second tap still opens its title.
+    private var rowDragGesture: some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .named("listContent"))
+            .onChanged { value in
+                if dragSession == nil {
+                    beginDrag(at: value)
+                }
+                guard var drag = dragSession else { return }
+                updateDrag(&drag, to: value.location)
+            }
+            .onEnded { _ in
+                endDrag()
+                // Cleared a turn after the mouse-up: the tap that SwiftUI may
+                // report for the same release has to see the flag, or it would
+                // select the row again / open its title right after a move.
+                DispatchQueue.main.async { justDragged = false }
+            }
+    }
+
+    /// Starts a drag, if this press landed somewhere that is allowed to start
+    /// one.
+    ///
+    /// The row is found from the frames the rows reported, filtered to tasks
+    /// that are actually on screen — the frame table keeps entries for rows that
+    /// have since gone, and a stale frame sitting over a live row would make the
+    /// wrong task jump.
+    ///
+    /// Presses on the checkbox or the disclosure triangle are ignored: those
+    /// are buttons first, and dragging a row by its tick box is not a gesture
+    /// anyone means. Everything else on the row — the title, the space after
+    /// it, the indent — starts a move.
+    private func beginDrag(at value: DragGesture.Value) {
+        guard dragSession == nil else { return }
+        let live = Set(tasks.map(\.id))
+        guard let hit = frameStore.frames.first(where: {
+                  live.contains($0.key) && $0.value.contains(value.startLocation)
+              }),
+              let branch = branch(with: hit.key)
+        else { return }
+
+        let item = branch.item
+        let depth = branch.depth
+        let rowFrame = hit.value
+        guard !item.done, model.editing != item.id else { return }
+
+        let leading = rowFrame.minX + 16 + CGFloat(depth) * Theme.indentWidth
+        guard value.startLocation.x > leading + Theme.markerWidth + 8 else { return }
+
+        let hasDisclosure = store.hasChildren(item.id) && depth < TodoStore.maxDepth
+        // The star is a button too, and it sits just left of the disclosure. A
+        // press that starts on either one is a click, not a drag of the row.
+        let stamp = item.reminder == nil ? 0 : ReminderStamp.width + 10
+        let controls: CGFloat = (hasDisclosure ? 24 : 12) * Theme.scale + stamp
+        let trailing = rowFrame.maxX - 16 - controls - 4
+        guard value.startLocation.x < trailing else { return }
+
+        let scope = store.reorderableSiblings(of: item.id)
+        guard scope.count > 1,
+              let index = scope.firstIndex(of: item.id)
+        else { return }
+
+        // Commits an open title, and makes sure the row being picked up is the
+        // one the keyboard is on — the same hand-off a click makes, so Space and
+        // ⌫ act on the row the user just picked up. A multi-selection survives
+        // the drag when the row being moved is already its focus: the other
+        // selected rows stay selected, matching what ⌥↑/⌥↓ do.
+        prepareForDrag(item.id)
+        justDragged = true
+
+        withAnimation(.easeInOut(duration: 0.16)) {
+            dragSession = DragSession(
+                taskID: item.id,
+                depth: depth,
+                item: item,
+                scope: scope,
+                grabOffset: value.startLocation.y - rowFrame.minY,
+                rowHeight: rowFrame.height,
+                pointer: value.location,
+                targetIndex: index
+            )
+        }
+    }
+
+    /// The branch a task row belongs to, from the list as it is drawn now.
+    private func branch(with id: UUID) -> TodoStore.Branch? {
+        for row in rows {
+            if case .task(let branch) = row, branch.item.id == id {
+                return branch
+            }
+        }
+        return nil
+    }
+
+    /// Turns a pointer position into a drop index.
+    ///
+    /// Uses the frames the rows are reporting *now*, including the gap that has
+    /// already opened, so the decision matches what the pointer is over. Rows
+    /// outside this section, and the gap itself, return the current target
+    /// unchanged — that is what stops the target flickering at a boundary.
+    private func updateDrag(_ drag: inout DragSession, to pointer: CGPoint) {
+        let nextIndex = Reorder.targetIndex(
+            pointerY: pointer.y,
+            section: drag.scope,
+            moving: drag.taskID,
+            frames: frameStore.frames,
+            currentTarget: drag.targetIndex
+        )
+
+        drag.pointer = pointer
+        let changed = nextIndex != drag.targetIndex
+        drag.targetIndex = nextIndex
+
+        if changed {
+            withAnimation(.easeInOut(duration: 0.16)) { dragSession = drag }
+        } else {
+            dragSession = drag
+        }
+    }
+
+    /// Commits the drop, if the row actually moved.
+    ///
+    /// One `store.move`, so the whole drag is one ⌘Z. The preview is already
+    /// showing the new order, which means clearing it only swaps the gap for
+    /// the real row in the same place.
+    private func endDrag() {
+        guard let drag = dragSession else { return }
+        // The list can change under a drag (⌘Z is handled by the controller's
+        // monitor even with the button down). If the section is no longer the
+        // same, the index in this session no longer means anything, so drop the
+        // preview rather than moving a row somewhere it was never dragged.
+        guard store.reorderableSiblings(of: drag.taskID) == drag.scope else {
+            cancelDrag()
+            return
+        }
+        let original = drag.scope.firstIndex(of: drag.taskID)
+        if let original, original != drag.targetIndex {
+            store.move(id: drag.taskID, toSectionIndex: drag.targetIndex)
+        }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            dragSession = nil
+        }
+    }
+
+    /// Drops the preview without touching the list. Escape and a panel hidden
+    /// mid-drag both come through here.
+    ///
+    /// `resetTap` is false for Escape: the mouse button is still down, and the
+    /// release will produce a tap. The flag has to stay set until the drag
+    /// gesture's own `onEnded` clears it, or cancelling and releasing would open
+    /// the row's title. A panel that is being hidden has no such release to
+    /// wait for, so it clears the flag itself.
+    private func cancelDrag(resetTap: Bool = true) {
+        if dragSession != nil {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                dragSession = nil
+            }
+        }
+        if resetTap {
+            DispatchQueue.main.async { justDragged = false }
+        } else {
+            // The release that ends the gesture normally clears this from
+            // `onEnded`. This is the net under a gesture that was cancelled
+            // outright and never got one: a click a second later should not be
+            // swallowed forever.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                justDragged = false
+            }
+        }
+    }
+
+    /// Scrolls the list when the pointer is held near its top or bottom edge.
+    ///
+    /// Called only from the ticker that exists while a drag is on screen. The
+    /// pointer's position is moved forward in content coordinates by the same
+    /// amount the content slid underneath it, which keeps the floating row
+    /// under the cursor and lets the drop target advance through rows that were
+    /// off screen when the drag began.
+    private func pollAutoScroll() {
+        guard var drag = dragSession,
+              let scrollView = scrollBox.scrollView,
+              let window = scrollView.window
+        else { return }
+
+        let clip = scrollView.contentView
+        let inClip = clip.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        let height = clip.bounds.height
+        let hotZone: CGFloat = 26
+        let fromTop = clip.isFlipped ? inClip.y : height - inClip.y
+        let fromBottom = clip.isFlipped ? height - inClip.y : inClip.y
+
+        var scrollDown: CGFloat = 0
+        if fromTop < hotZone {
+            scrollDown = -Self.autoScrollSpeed(distanceIntoEdge: hotZone - fromTop)
+        } else if fromBottom < hotZone {
+            scrollDown = Self.autoScrollSpeed(distanceIntoEdge: hotZone - fromBottom)
+        }
+        guard scrollDown != 0 else { return }
+
+        let documentHeight = scrollView.documentView?.bounds.height ?? 0
+        let maximum = max(0, documentHeight - height)
+        let old = clip.bounds.origin
+        let next = min(max(0, old.y + (clip.isFlipped ? scrollDown : -scrollDown)), maximum)
+        guard next != old.y else { return }
+
+        clip.scroll(to: NSPoint(x: old.x, y: next))
+        scrollView.reflectScrolledClipView(clip)
+
+        // Content coordinates run downwards. Scrolling down moves the content
+        // up under a stationary pointer, so the pointer is further down the
+        // document by exactly the distance the content moved.
+        let advanced = clip.isFlipped ? next - old.y : old.y - next
+        drag.pointer.y += advanced
+
+        let previous = drag.targetIndex
+        drag.targetIndex = Reorder.targetIndex(
+            pointerY: drag.pointer.y,
+            section: drag.scope,
+            moving: drag.taskID,
+            frames: frameStore.frames,
+            currentTarget: drag.targetIndex
+        )
+        if drag.targetIndex != previous {
+            withAnimation(.easeInOut(duration: 0.16)) { dragSession = drag }
+        } else {
+            dragSession = drag
+        }
+    }
+
+    /// Faster the closer the pointer is to the edge, but never a jump cut.
+    private static func autoScrollSpeed(distanceIntoEdge: CGFloat) -> CGFloat {
+        let clamped = min(max(0, distanceIntoEdge), 26)
+        return 2 + (clamped / 26) * 8
+    }
+
+    // MARK: - Problems
+
+    /// Above the footer on both screens, so a list that is not being saved
+    /// cannot be missed. The path to the data folder is one click away.
+    private func problemBanner(_ message: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("!")
+                .frame(width: Theme.markerWidth, alignment: .leading)
+            Text(message)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("show") {
+                NSWorkspace.shared.open(TodoStore.directoryURL())
+            }
+            Button("dismiss") {
+                store.dismissProblem()
+                model.reminderWarning = nil
+            }
+        }
+        .buttonStyle(.plain)
+        .font(Theme.monospacedSmall)
+        .foregroundStyle(Theme.danger)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Theme.raised)
+    }
+
     // MARK: - Footer
 
     private var footer: some View {
@@ -585,7 +1163,9 @@ struct PanelView: View {
 
             Spacer(minLength: 0)
 
-            Text(hint)
+            // A notice borrows the hint's place, so it adds no bar of its own.
+            Text(model.notice ?? hint)
+                .foregroundStyle(model.notice == nil ? Theme.dim : Theme.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
 
@@ -602,34 +1182,31 @@ struct PanelView: View {
     ///
     /// The finished count lives in the hint now, beside the key that throws it
     /// away. Saying it in both places was what pushed the footer past its width
-    /// once pinning was added, and `⇧⌫ clear 3 done` says the same thing in the
+    /// once starring was added, and `⇧⌫ clear 3` says the same thing in the
     /// one place it is useful.
     private var countLabel: String {
         "\(store.openCount) open"
     }
 
     private var hint: String {
-        if model.showingSettings { return "esc to go back" }
-        if model.mode == .input { return "↓ list · esc close" }
+        if model.showingSettings || model.showingHelp { return "esc to go back" }
+        if model.mode == .input { return "↓ list · ? keys · esc close" }
 
         // Only the verbs that are not guessable: ↑↓, Space and ⌫ say what they
         // do, and each of them is written on a row. Enter and ⇧Enter mean
         // something new here, and neither is written anywhere.
         //
         // Measured at 11pt monospaced against the 396pt this row has for the
-        // count and the hint: 324.0pt with nothing finished, and 446.4pt with
-        // three done. The finished state is allowed to scale — at the 0.85
-        // floor it is 379.4pt, which fits, and the old done state was already
-        // scaling to 0.91.
-        var text = "↵ sub · ⇧↵ edit · tab · ⌥P pin · esc"
-        if store.doneCount > 0 {
-            text += " · ⇧⌫ clear \(store.doneCount) done"
+        // count and the hint. The finished state is allowed to scale to 0.85.
+        var text = "↵ sub · ⇧↵ edit · ⌘Z undo · ? keys"
+        if store.clearableCount > 0 {
+            text += " · ⇧⌫ clear \(store.clearableCount)"
         }
         return text
     }
 
     /// Header shown in place of the prompt while settings are open.
-    private var settingsHeader: some View {
+    private func header(_ title: String) -> some View {
         HStack(spacing: 8) {
             Text(">")
                 .font(Theme.promptFont)
@@ -638,7 +1215,7 @@ struct PanelView: View {
             // Dimmed to match the `add a task` placeholder. Both rows stand in
             // for the same thing — a line you type into — so they should not
             // differ in brightness when you move between them.
-            Text("settings")
+            Text(title)
                 .font(Theme.promptFont)
                 .foregroundStyle(Theme.dim)
             Spacer(minLength: 0)
@@ -646,10 +1223,69 @@ struct PanelView: View {
         // Without this the header is two `Text`s and therefore ~17pt tall,
         // while the prompt row is 50pt because it wraps a 24pt text field. The
         // 7pt difference put the header and its divider visibly higher.
-        .frame(height: 24)
+        .frame(height: 24 * Theme.scale)
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 12)
+    }
+
+    private func settingRow(
+        marker: String, lit: Bool, label: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Text(marker)
+                    .foregroundStyle(lit ? Theme.accent : Theme.dim)
+                    .frame(width: Theme.markerWidth, alignment: .leading)
+                Text(label)
+                    .foregroundStyle(Theme.primary)
+            }
+            .font(Theme.settingsLabel)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Help and notices
+
+    private static let keyList: [(String, String)] = [
+        ("↵", "add task · add sub task"),
+        ("↓ ↑", "move into and around the list"),
+        ("space", "tick or untick"),
+        ("⇧↵ ← →", "edit the title"),
+        ("tab", "open or close sub tasks"),
+        ("⌫", "delete"),
+        ("⇧⌫", "clear finished"),
+        ("⌥S", "star"),
+        ("⌥R", "set a reminder"),
+        ("→ →", "title, then reminder"),
+        ("⌥↑ ⌥↓", "reorder"),
+        ("⇧↑ ⇧↓", "select several"),
+        ("⌘A", "select all"),
+        ("⌘V", "paste lines as tasks"),
+        ("⌘Z ⇧⌘Z", "undo · redo"),
+        ("?", "this list"),
+        ("esc", "back · close"),
+    ]
+
+    private var helpBody: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Self.keyList, id: \.0) { key, meaning in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(key)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 76 * Theme.scale, alignment: .leading)
+                        Text(meaning)
+                            .foregroundStyle(Theme.primary)
+                    }
+                }
+            }
+            .font(Theme.settingsLabel)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
     }
 
     /// Settings fill the content area, stacked from the top and scrollable so
@@ -676,10 +1312,23 @@ struct PanelView: View {
                             .frame(width: Theme.markerWidth, alignment: .leading)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("start at login")
+                    .accessibilityValue(launchAtLogin ? "on" : "off")
 
                     Text("start at login")
                         .font(Theme.settingsLabel)
                         .foregroundStyle(Theme.primary)
+                }
+
+                settingRow(
+                    marker: model.tallPanel ? "[x]" : "[]",
+                    lit: model.tallPanel,
+                    label: "tall panel"
+                ) { model.tallPanel.toggle() }
+
+                settingRow(marker: ">", lit: true, label: "text size: \(model.textSize.rawValue)") {
+                    model.textSize = model.textSize.next
+                    model.enterList()
                 }
 
                 // Inset to the content margin, ending flush with the text
@@ -715,7 +1364,7 @@ struct PanelView: View {
             Text(label)
                 .font(Theme.settingsLabel)
                 .foregroundStyle(Theme.primary)
-                .frame(width: 88, alignment: .leading)
+                .frame(width: 88 * Theme.scale, alignment: .leading)
             KeyRecorder(
                 role: role,
                 onConflict: { shortcutError = $0 },
@@ -748,11 +1397,12 @@ struct PanelView: View {
     ///
     /// Enter is "one more thing", so it stays here and the next Enter is the
     /// next thing. Sub-tasks are asked for: ↵ on a highlighted task, or Tab.
-    private func submit() {
+    private func submit(plain: Bool = false) {
         let text = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         model.draft = ""
-        store.add(text)
+        let read = plain ? nil : WhenParser.split(text)
+        store.add(read?.title ?? text, reminder: read?.reminder)
     }
 
     private func enterList() {
@@ -765,7 +1415,18 @@ struct PanelView: View {
         model.enterList()
     }
 
+    private func toggleHelp() {
+        model.showingHelp.toggle()
+        if model.showingHelp {
+            model.showingSettings = false
+            model.enterList()
+        } else {
+            model.requestInputFocus()
+        }
+    }
+
     private func toggleSettings() {
+        model.showingHelp = false
         model.showingSettings.toggle()
         if model.showingSettings {
             // Re-read on open: the state can be changed behind our back in
@@ -786,11 +1447,28 @@ struct PanelView: View {
     private func handleListKey(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
+        if model.showingHelp {
+            if Int(event.keyCode) == Int(KeyCode.escape) || event.characters == "?" {
+                toggleHelp()
+            }
+            return true
+        }
+
         // With settings showing, the list is not on screen — only leave.
         if model.showingSettings {
             if Int(event.keyCode) == Int(KeyCode.escape) {
                 model.showingSettings = false
                 model.requestInputFocus()
+            }
+            return true
+        }
+
+        // While a row is being dragged the pointer owns the list. Escape puts
+        // the preview back; every other key is swallowed rather than acting on
+        // a selection the drag is in the middle of changing.
+        if dragSession != nil {
+            if Int(event.keyCode) == Int(KeyCode.escape) {
+                cancelDrag(resetTap: false)
             }
             return true
         }
@@ -805,15 +1483,48 @@ struct PanelView: View {
             return true
         }
 
-        // ⌥P pins the selection to the top of its group. It sits above the
+        if !command, event.characters == "?" {
+            toggleHelp()
+            return true
+        }
+
+        // ⌥S stars the selection to the top of its group. It sits above the
         // modifier guard below — that guard is about combinations that belong
         // to somebody else, and this one is ours.
         if modifiers.contains(.option),
            !command,
            !modifiers.contains(.control),
-           event.charactersIgnoringModifiers == "p" {
-            togglePinSelection()
+           event.charactersIgnoringModifiers == "s" {
+            toggleStarSelection()
             return true
+        }
+
+        // ⌥R opens the time field without going through the title.
+        if modifiers.contains(.option),
+           !command,
+           !modifiers.contains(.control),
+           event.charactersIgnoringModifiers == "r" {
+            if let id = model.focusedRow, let item = task(with: id) { beginTiming(item) }
+            return true
+        }
+
+        // ⌥↑ and ⌥↓ move the highlighted row one place in its section. Like
+        // ⌥S this is ours, so it sits above the "no modifiers" guard. It moves
+        // the focused row only: the arrow keys already choose one row to act
+        // on, and reordering is a spatial, one-at-a-time gesture.
+        if modifiers.contains(.option),
+           !command,
+           !modifiers.contains(.control) {
+            switch Int(event.keyCode) {
+            case Int(KeyCode.arrowUp):
+                moveFocused(by: -1)
+                return true
+            case Int(KeyCode.arrowDown):
+                moveFocused(by: 1)
+                return true
+            default:
+                break
+            }
         }
 
         // Everything below acts on the selection, and every one of them is
@@ -863,7 +1574,7 @@ struct PanelView: View {
             // it; without it the list fills with struck-through rows and the
             // work still to do gets pushed off the bottom of the panel.
             if shift {
-                store.clearCompleted()
+                announceDeletion { store.clearCompleted() }
                 model.select(nil)
                 return true
             }
@@ -1058,7 +1769,7 @@ struct PanelView: View {
     /// to the add-a-task bar. It used to go through `eraseBlankRow`, which ends
     /// in `enterList()`, so the keyboard stayed among the tasks and the next
     /// letter typed was a command: Space ticked something, ⌫ deleted it.
-    private func commitDraft(under parent: UUID) {
+    private func commitDraft(under parent: UUID, plain: Bool = false) {
         let text = model.draft(for: parent)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1072,7 +1783,9 @@ struct PanelView: View {
         // there is nothing to save it under. Leave the row and the text exactly
         // as they are: clearing them and then asking for the caret would put the
         // keyboard in a field that is never going to exist.
-        guard store.addSubtask(trimmed, under: parent) else { return }
+        let read = plain ? nil : WhenParser.split(trimmed)
+        guard store.addSubtask(read?.title ?? trimmed, under: parent, reminder: read?.reminder)
+        else { return }
 
         model.clearDraft(for: parent)
         model.showDraftRow(for: parent)
@@ -1111,9 +1824,89 @@ struct PanelView: View {
             onDelete: {},
             onCancel: { cancelEdit() },
             onClearSelection: {},
-            onEditingBegan: { model.adoptInputTarget(.edit(item.id)) }
+            onEditingBegan: { model.adoptInputTarget(.edit(item.id)) },
+            // → again at the very end carries on into the time.
+            onRightAtEnd: { beginTiming(item) }
         )
-        .frame(height: 20)
+        .frame(height: 20 * Theme.scale)
+    }
+
+    private func beginTiming(_ item: TodoItem) {
+        guard !item.done else { return }
+        // The same hand-over as `beginEditing`: save an open title without
+        // asking for the list in the same turn as the new field.
+        if let open = model.editing {
+            let text = model.editDraft
+            model.endEditing()
+            store.rename(id: open, to: text)
+        }
+        commitTime()
+        dismissUnusedBlankRow()
+        model.select(item.id)
+        model.beginTiming(id: item.id, text: item.reminder?.editText() ?? "")
+    }
+
+    /// Saves what the time field holds, if it can be read, and closes it.
+    private func commitTime() {
+        guard let id = model.timing else { return }
+        store.setReminder(from: model.timeDraft, id: id)
+        model.endTiming()
+    }
+
+    private func closeTime(_ id: UUID) {
+        model.endTiming()
+        model.select(id)
+        model.enterList()
+    }
+
+    private func timeRow(_ item: TodoItem, depth: Int) -> some View {
+        let text = model.timeDraft
+        let read = WhenParser.when(text)
+        let meaning = text.trimmingCharacters(in: .whitespaces).isEmpty
+            ? (item.reminder == nil ? "fri 10am" : "↵ removes it")
+            // The day only: the time is already there in the field.
+            : read.map { Reminder(date: $0.date, allDay: true).fullText() } ?? "not a time"
+
+        return HStack(spacing: 8) {
+            Text("when >")
+                .foregroundStyle(Theme.accent)
+            PromptField(
+                fieldKey: PromptFields.time(item.id),
+                text: $model.timeDraft,
+                focusToken: model.timeFocusToken,
+                placeholder: "",
+                font: Theme.rowFont,
+                // Return on words that are not a time stays put.
+                onSubmit: {
+                    if store.setReminder(from: model.timeDraft, id: item.id) { closeTime(item.id) }
+                },
+                onMoveDown: { commitTime(); closeTime(item.id) },
+                onMoveUp: { commitTime(); closeTime(item.id) },
+                onDelete: {},
+                onCancel: { closeTime(item.id) },
+                onClearSelection: {},
+                onEditingBegan: { model.adoptInputTarget(.time(item.id)) },
+                onLeftAtStart: {
+                    commitTime()
+                    // Re-read: committing may have changed the task.
+                    if let fresh = task(with: item.id) { beginEditing(fresh, caret: .end) }
+                }
+            )
+            // A fixed width, so the date beside it can never squeeze what
+            // is being typed.
+            .frame(width: 150 * Theme.scale, height: 20 * Theme.scale)
+            Text(meaning)
+                .font(Theme.monospacedSmall)
+                .foregroundStyle(text.isEmpty || read != nil ? Theme.dim : Theme.danger)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(Theme.monospaced)
+        .padding(.leading, 16 + CGFloat(depth) * Theme.indentWidth + Theme.markerWidth + 10)
+        .padding(.trailing, 16)
+        .padding(.vertical, 5)
+        .background(Theme.selection)
     }
 
     private func beginEditing(_ item: TodoItem, caret: PanelModel.EditCaret) {
@@ -1129,6 +1922,7 @@ struct PanelView: View {
             model.endEditing()
             store.rename(id: open, to: text)
         }
+        commitTime()
         dismissUnusedBlankRow()
         model.beginEditing(id: item.id, title: item.title, caret: caret)
     }
@@ -1189,22 +1983,44 @@ struct PanelView: View {
         ))
     }
 
-    /// ⌥P, on whatever is selected.
+    /// ⌥S, on whatever is selected.
     ///
-    /// The highlight stays on the pinned row rather than moving on the way it
-    /// does after a tick: a pin is a deliberate promotion, so the thing you
+    /// The highlight stays on the starred row rather than moving on the way it
+    /// does after a tick: starring is a deliberate promotion, so the thing you
     /// promoted is the thing you want to keep looking at. It only scrolls when
     /// the row actually moved — scrolling a row that was already at the top is
     /// the same unrequested jump the click path was fixed for.
-    private func togglePinSelection() {
+    private func toggleStarSelection() {
         let ids = selectedItems.map(\.id)
         guard !ids.isEmpty, let focused = model.focusedRow else { return }
         let before = rowIDs.firstIndex(of: focused)
 
-        store.togglePinned(ids: ids)
+        store.toggleStarred(ids: ids)
 
         guard rowIDs.firstIndex(of: focused) != before else { return }
         model.noteKeyboardMove(to: focused)
+    }
+
+    /// ⌥↑ / ⌥↓, on the row the keyboard is actually on.
+    ///
+    /// Deliberately not the whole selection, the way starring and Space are. A
+    /// reorder is spatial: the row under the highlight moves, and the other
+    /// selected rows are left where they are. Moving a non-contiguous block by
+    /// one would have to decide what happens to the unselected rows in between.
+    ///
+    /// The store declines a move past the end of the section, a done task, or a
+    /// task alone in its group, so none of those spends a ⌘Z press.
+    private func moveFocused(by offset: Int) {
+        guard let id = model.focusedRow, draftParent(for: id) == nil else { return }
+        let section = store.reorderableSiblings(of: id)
+        guard let position = section.firstIndex(of: id) else { return }
+        let target = position + offset
+        guard target >= 0, target < section.count else { return }
+
+        _ = withAnimation(.easeInOut(duration: 0.16)) {
+            store.move(id: id, toSectionIndex: target)
+        }
+        model.noteKeyboardMove(to: id)
     }
 
     /// Takes an unused blank sub-task row away, leaving the branch and the
@@ -1219,12 +2035,12 @@ struct PanelView: View {
         // Never throw away something half-typed.
         //
         // Trimmed, because `commitDraft` decides "nothing written" on the
-        // trimmed text and this guard was testing the raw one. Two spaces in the
-        // row therefore satisfied neither: Return refused to save a blank task,
-        // Delete refused to remove the row, and ⌫ could not rescue it either —
-        // `PromptField` only reports a delete when the field is *completely*
-        // empty, so with characters to erase it went back to the field. The row
-        // was stuck.
+        // trimmed text and this guard was testing the raw one. Two spaces in
+        // the row therefore satisfied neither: Return refused to save a blank
+        // task, Delete refused to remove the row, and ⌫ could not rescue it
+        // either — `PromptField` only reports a delete when the field is
+        // *completely* empty, so with characters to erase it went back to the
+        // field. The row was stuck.
         guard model.draftIsBlank(parent) else { return }
         model.clearDraft(for: parent)
         hideDraftRow(for: parent)
@@ -1259,29 +2075,40 @@ struct PanelView: View {
             tasks.firstIndex(where: { $0.id == item.id })
         }) else { return }
 
-        let ids = selectedItems.map(\.id)
-        store.delete(ids: ids)
+        remove(selectedItems.map(\.id), at: slot, from: tasks[slot].parentID)
+    }
 
+    /// Single-task delete, from the row's right-click menu.
+    private func delete(id: UUID) {
+        guard let slot = tasks.firstIndex(where: { $0.id == id }) else { return }
+        remove([id], at: slot, from: tasks[slot].parentID)
+    }
+
+    /// Deletes, says so, and moves the highlight. `parent` is the task the
+    /// acted-on row hung under, if any.
+    private func remove(_ ids: [UUID], at slot: Int, from parent: UUID?) {
+        announceDeletion { store.delete(ids: ids) }
+
+        let emptied = parent.flatMap { store.hasChildren($0) ? nil : $0 }
         // `tasks` after the delete, not "the old list minus these ids": deleting
         // a parent takes its sub-tasks with it, and those were never selected.
         model.select(model.selectionAfterChange(
             slot: slot,
             change: .deleted,
             changed: ids,
-            after: tasks.map(\.id)
+            after: tasks.map(\.id),
+            emptiedParent: emptied
         ))
+        // Highlighted means the keys act on it, so the list takes the keyboard
+        // even when the delete came from the right-click menu.
+        if emptied != nil { model.enterList() }
     }
 
-    /// Single-task delete, from the row's right-click menu.
-    private func delete(id: UUID) {
-        guard let slot = tasks.firstIndex(where: { $0.id == id }) else { return }
-        store.delete(id: id)
-        model.select(model.selectionAfterChange(
-            slot: slot,
-            change: .deleted,
-            changed: [id],
-            after: tasks.map(\.id)
-        ))
+    private func announceDeletion(_ change: () -> Void) {
+        let before = store.items.count
+        change()
+        let gone = before - store.items.count
+        if gone > 0 { model.showNotice(PanelModel.deletedNotice(gone)) }
     }
 }
 
@@ -1297,5 +2124,6 @@ private struct SettingsButton: View {
                 .foregroundStyle(isOpen ? Theme.primary : Theme.dim)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("settings")
     }
 }

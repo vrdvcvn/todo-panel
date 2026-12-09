@@ -41,8 +41,37 @@ struct TodoItem: Codable, Identifiable, Equatable {
     /// "never opened" have to be different, and only `expanded` says which.
     var expanded: Bool
 
-    /// Pinned to the top of its group. See `TodoStore.newestFirst`.
-    var pinned: Bool
+    /// Starred to the top of its group. See `TodoStore.topLevelOrder`.
+    ///
+    /// Called "pinned" in files written before the marker became a star. The
+    /// decoder accepts both names; the next real change writes `starred`.
+    var starred: Bool
+
+    /// Where this task sits among its siblings, independent of done/starred.
+    ///
+    /// A rank, not a row number: it is deliberately fractional so inserting a
+    /// task between two neighbours can give it a value halfway between theirs
+    /// without rewriting the rest of the list. Top-level tasks start with
+    /// descending keys (newest first); sub-tasks start with ascending ones
+    /// (oldest first). Done/starred grouping still wins over this when drawing,
+    /// so ticking a task off or starring it does not destroy the order.
+    ///
+    /// `nil` means "a file written before reordering existed". `TodoStore.load`
+    /// fills those in from `createdAt` in memory, so an old file keeps the order
+    /// it always had. It is only written back by the next real change.
+    var sortKey: Double?
+
+    /// When to remind, and whether only the day was given. See `Reminder`.
+    var remindAt: Date?
+    var remindAllDay: Bool
+
+    var reminder: Reminder? {
+        get { remindAt.map { Reminder(date: $0, allDay: remindAllDay) } }
+        set {
+            remindAt = newValue?.date
+            remindAllDay = newValue?.allDay ?? false
+        }
+    }
 
     init(
         id: UUID = UUID(),
@@ -52,7 +81,10 @@ struct TodoItem: Codable, Identifiable, Equatable {
         completedAt: Date? = nil,
         parentID: UUID? = nil,
         expanded: Bool = false,
-        pinned: Bool = false
+        starred: Bool = false,
+        sortKey: Double? = nil,
+        remindAt: Date? = nil,
+        remindAllDay: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -61,20 +93,35 @@ struct TodoItem: Codable, Identifiable, Equatable {
         self.completedAt = completedAt
         self.parentID = parentID
         self.expanded = expanded
-        self.pinned = pinned
+        self.starred = starred
+        self.sortKey = sortKey
+        self.remindAt = remindAt
+        self.remindAllDay = remindAllDay
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, done, createdAt, completedAt, parentID, expanded, pinned
+        case id, title, done, createdAt, completedAt, parentID, expanded, starred, sortKey, remindAt, remindAllDay
+    }
+
+    /// The old name for `starred`. Read only; the encoder never writes it.
+    ///
+    /// Kept as a second key set rather than a case on `CodingKeys`, because a
+    /// `CodingKeys` case with no matching property makes the synthesized
+    /// `Encodable` conformance disappear.
+    private enum LegacyCodingKeys: String, CodingKey {
+        case pinned
     }
 
     /// Tolerates files written before `completedAt` existed, and back-fills it
     /// from `createdAt` so an already-finished task still sorts sensibly.
     ///
-    /// `parentID` and `expanded` are optional for the same reason: a list
-    /// written by an earlier build is simply a list of top-level tasks, with
-    /// nothing open. Reading it must not require the user to go through
-    /// the settings screen and re-save to make the file look new.
+    /// `parentID`, `expanded`, `starred` and `sortKey` are optional for the same
+    /// reason: a list written by an earlier build is simply a list of top-level
+    /// tasks, with nothing open. Reading it must not require the user to go
+    /// through the settings screen and re-save to make the file look new, so
+    /// `sortKey` is filled in by the store rather than demanded here. `pinned`
+    /// is the old name for `starred`, read so an existing starred task does not
+    /// lose its marker the first time this build opens the file.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -85,6 +132,12 @@ struct TodoItem: Codable, Identifiable, Equatable {
         if done, completedAt == nil { completedAt = createdAt }
         parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
         expanded = try container.decodeIfPresent(Bool.self, forKey: .expanded) ?? false
-        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        starred = try container.decodeIfPresent(Bool.self, forKey: .starred)
+            ?? decoder.container(keyedBy: LegacyCodingKeys.self)
+                .decodeIfPresent(Bool.self, forKey: .pinned)
+            ?? false
+        sortKey = try container.decodeIfPresent(Double.self, forKey: .sortKey)
+        remindAt = try container.decodeIfPresent(Date.self, forKey: .remindAt)
+        remindAllDay = try container.decodeIfPresent(Bool.self, forKey: .remindAllDay) ?? false
     }
 }

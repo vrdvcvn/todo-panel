@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import Carbon.HIToolbox
+import UserNotifications
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -10,6 +12,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let store = TodoStore()
     private lazy var panel = PanelController(store: store)
+    private let reminders = ReminderScheduler()
+    private var reminderSync: AnyCancellable?
 
     /// `todo --settings` opens the settings popover straight away. There is no
     /// Dock icon and no menu bar item, so without this there is no way to reach
@@ -22,6 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Diag.log("launched with \(store.items.count) item(s)")
 
         LoginItem.enableOnFirstRunIfNeeded()
+
+        // Registered before launch finishes: a notification that started the
+        // app is handed over as soon as this returns.
+        reminders.register(delegate: self)
+        reminders.onWarning = { [weak self] in self?.panel.showReminderWarning($0) }
+        // Sends the current list at once, then every change to it.
+        reminderSync = store.$items.sink { [weak self] in self?.reminders.sync($0) }
 
         // Any watcher from a previous run is now redundant, and two processes
         // holding the same shortcut makes the panel flicker.
@@ -111,5 +122,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "ok")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+}
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// Shown even while todo is in front.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        if let id = UUID(uuidString: notification.request.identifier) {
+            await ring(id)
+        }
+        return [.banner, .sound, .list]
+    }
+
+    private func ring(_ id: UUID) {
+        Diag.log("reminder fired while todo is active")
+        panel.nudge(id)
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let action = response.actionIdentifier
+        guard let id = UUID(uuidString: response.notification.request.identifier) else { return }
+        await handle(action, for: id)
+    }
+
+    private func handle(_ action: String, for id: UUID) {
+        switch action {
+        case ReminderScheduler.done:
+            if store.items.first(where: { $0.id == id })?.done == false { store.toggle(id: id) }
+        case ReminderScheduler.snooze:
+            store.setReminder(
+                Reminder(date: Date().addingTimeInterval(3600), allDay: false), id: id)
+        case UNNotificationDefaultActionIdentifier:
+            panel.show(highlighting: id)
+        default:
+            break
+        }
     }
 }

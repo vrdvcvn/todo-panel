@@ -19,7 +19,7 @@ final class PanelModel: ObservableObject {
     /// Which text field the caret is in.
     ///
     /// There are two: the one at the top of the panel, and the blank row under
-    /// an expanded task where its next sub-task is typed. Both are real
+    /// an expanded task where its next sub-task gets typed. Both are real
     /// `NSTextField`s and both need to be able to take the caret, so this is
     /// what decides which one `requestInputFocus()` is asking.
     enum InputTarget: Equatable {
@@ -32,6 +32,8 @@ final class PanelModel: ObservableObject {
         /// and typing it again — which loses its place in the list *and* every
         /// sub-task under it, over one wrong letter.
         case edit(UUID)
+        /// The `when >` field under a task.
+        case time(UUID)
     }
 
     @Published var draft: String = ""
@@ -43,6 +45,79 @@ final class PanelModel: ObservableObject {
     /// read it to decide where to put keyboard focus: settings mode has no text
     /// field, so focus has to go to the list key catcher or Escape goes nowhere.
     @Published var showingSettings = false
+    /// Whether the key list is up. Like settings, it has no text field.
+    @Published var showingHelp = false
+
+    // MARK: - Appearance
+
+    private let defaults: UserDefaults
+
+    @Published var textSize: TextSize {
+        didSet {
+            defaults.set(textSize.rawValue, forKey: "textSize")
+            Theme.scale = textSize.scale
+        }
+    }
+
+    @Published var tallPanel: Bool {
+        didSet {
+            defaults.set(tallPanel, forKey: "tallPanel")
+            Theme.tall = tallPanel
+            onHeightChange?()
+        }
+    }
+
+    /// The window belongs to the controller, so it is told rather than asked.
+    var onHeightChange: (() -> Void)?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let size = defaults.string(forKey: "textSize").flatMap(TextSize.init) ?? .normal
+        let tall = defaults.bool(forKey: "tallPanel")
+        textSize = size
+        tallPanel = tall
+        Theme.scale = size.scale
+        Theme.tall = tall
+    }
+
+    // MARK: - Notices
+
+    /// A short-lived line saying what just happened, or `nil`.
+    @Published private(set) var notice: String?
+    private var noticeTimer: Task<Void, Never>?
+
+    static func deletedNotice(_ count: Int) -> String {
+        "deleted \(count) \(count == 1 ? "task" : "tasks") · ⌘Z to undo"
+    }
+
+    func showNotice(_ text: String) {
+        notice = text
+        noticeTimer?.cancel()
+        noticeTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
+        }
+    }
+
+    func clearNotice() {
+        noticeTimer?.cancel()
+        notice = nil
+    }
+
+    /// Bumped when the panel is hidden while a drag is in progress.
+    ///
+    /// The drag is a view-local gesture: it keeps its own preview order and
+    /// writes nothing to the store until the mouse comes up. Hiding the panel
+    /// while the button is still down has to take that preview away, or the
+    /// next time the panel opens it comes back with a task floating in mid-air.
+    /// The controller cannot reach the view's `@State`, so it bumps this and
+    /// the view cancels.
+    @Published private(set) var reorderCancelToken = 0
+
+    func cancelReorder() {
+        reorderCancelToken += 1
+    }
 
     /// Where the caret is. Defaults to the top prompt.
     @Published private(set) var inputTarget: InputTarget = .root
@@ -116,7 +191,13 @@ final class PanelModel: ObservableObject {
     /// The draft is deliberately kept. Reopening the panel is not a reason to
     /// throw away half a task someone already typed.
     func resetToInput() {
+        // A drag preview is view state that no longer means anything once the
+        // panel has been put away. Bumping the token makes the view drop it on
+        // the way back in.
+        cancelReorder()
         showingSettings = false
+        showingHelp = false
+        clearNotice()
         requestInputFocus()
     }
 
@@ -145,6 +226,10 @@ final class PanelModel: ObservableObject {
 
     func enterList() {
         mode = .list
+        // The caret has left whatever field it was in. Remembering a blank
+        // sub-task row here made deleting that branch's last sub-task look like
+        // the caret's own row closing, which sends the keyboard to the top.
+        inputTarget = .root
         listFocusToken += 1
     }
 
@@ -189,8 +274,9 @@ final class PanelModel: ObservableObject {
     @Published private(set) var editDraft: String = ""
 
     /// Where the caret was asked to go. Held rather than passed straight to the
-    /// field because the field is created and updated later, and by then the
-    /// call that asked for it has long gone.
+    /// field because the field can only be told where the caret goes once it
+    /// has the keyboard, and the field is created and updated later — by then
+    /// the call that asked for it has long gone.
     private var editCaret: EditCaret = .end
 
     private var editOriginal = ""
@@ -253,6 +339,39 @@ final class PanelModel: ObservableObject {
         guard let id else { return }
         select(id)
         enterList()
+    }
+
+    // MARK: - Setting a time
+
+    /// The task whose time field is open, and what it holds.
+    @Published private(set) var timing: UUID?
+    @Published var timeDraft = ""
+    @Published private(set) var timeFocusToken = 0
+
+    func beginTiming(id: UUID, text: String) {
+        timing = id
+        timeDraft = text
+        inputTarget = .time(id)
+        mode = .input
+        timeFocusToken += 1
+    }
+
+    func endTiming() {
+        timing = nil
+        timeDraft = ""
+        if case .time = inputTarget { inputTarget = .root }
+    }
+
+    /// A line for the banner when notifications cannot be delivered.
+    @Published var reminderWarning: String?
+
+    /// How often each task's reminder has rung while the panel was up.
+    @Published private(set) var rings: [UUID: Int] = [:]
+
+    func ring(_ id: UUID, title: String) {
+        rings[id, default: 0] += 1
+        // The footer says it too, for a row that is scrolled out of sight.
+        showNotice("reminder: \(title)")
     }
 
     // MARK: - Sub-task keys
@@ -333,10 +452,10 @@ final class PanelModel: ObservableObject {
     /// Whether a blank sub-task row is unused.
     ///
     /// Trimmed, because "unused" has to mean the same thing everywhere. The
-    /// save path tests the trimmed text and the dismissal paths used to test the
-    /// raw one, so a row holding nothing but spaces was blank to one and full
-    /// to the other — Return declined to add a task, Delete declined to remove
-    /// the row, and nothing could shift it either way.
+    /// save path tests the trimmed text and the dismissal paths used to test
+    /// the raw one, so a row holding nothing but spaces was blank to one and
+    /// full to the other: Return declined to save, Delete declined to remove
+    /// it, and nothing could shift it either way.
     func draftIsBlank(_ parent: UUID) -> Bool {
         draft(for: parent).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -353,6 +472,7 @@ final class PanelModel: ObservableObject {
         case .root: return draft
         case .child(let parent): return draft(for: parent)
         case .edit: return editDraft
+        case .time: return timeDraft
         }
     }
 
@@ -366,8 +486,10 @@ final class PanelModel: ObservableObject {
     /// words back, and answering with "here is your task, deleted" is the worst
     /// thing the key could do.
     var isEditingTitle: Bool {
-        if case .edit = inputTarget { return true }
-        return false
+        switch inputTarget {
+        case .edit, .time: return true
+        case .root, .child: return false
+        }
     }
 
     /// The blank sub-task row the caret is in, if it is in one.
@@ -531,9 +653,15 @@ final class PanelModel: ObservableObject {
         slot: Int,
         change: ListChange,
         changed: [UUID],
-        after: [UUID]
+        after: [UUID],
+        emptiedParent: UUID? = nil
     ) -> UUID? {
         guard !after.isEmpty else { return nil }
+        // The last sub-task went: the task it hung under takes the highlight,
+        // not whichever row happened to slide into the gap.
+        if change == .deleted, let emptiedParent, after.contains(emptiedParent) {
+            return emptiedParent
+        }
         var index = min(max(0, slot), after.count - 1)
 
         switch change {
